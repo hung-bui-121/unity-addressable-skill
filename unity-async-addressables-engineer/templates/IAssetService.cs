@@ -1,0 +1,216 @@
+// IAssetService.cs — the service seam.
+//
+// Reference implementation sketch for the unity-async-addressables-engineer skill.
+// NOT compiled or tested in this repository. Adapt it; validate every version-scoped comment against
+// your project's package pins first (procedure: ../references/sources.md).
+//
+// Why the seam exists at all (../references/asset-ownership.md §2): the load-bearing property is not
+// "there is an interface", it is that exactly ONE layer calls Addressables.Release and that layer can
+// enumerate everything live. Without it you cannot answer who owns, who releases, what dedupes two
+// consumers, or when a catalog update is safe — those become unanswerable, not merely inconvenient.
+//
+// Rules this surface enforces by construction:
+//   * No AsyncOperationHandle anywhere in the public API. A handle is an ownership token; exposing it
+//     exports the ownership problem back to the callers the service exists to protect.
+//   * CancellationToken last on every async method, and it must be a real scope/lifetime token.
+//     CancellationToken.None is the tell that a load has no lifetime.
+//   * IProgress<float>, not a callback: UniTask's ToUniTask takes IProgress<float> natively and an
+//     IProgress implementation avoids the per-report lambda allocation.
+//   * Download and load are separate methods because they are separate stages. Downloading dependencies
+//     puts bundles on disk; it loads nothing into memory. [Addressables 2.1 / 2.7]
+
+using System;
+using System.Collections.Generic;
+using System.Threading;
+using Cysharp.Threading.Tasks;
+using UnityEngine;
+
+namespace Game.Assets
+{
+    /// <summary>
+    /// Typed address of one Addressable asset. A PROJECT type — Addressables ships no such thing.
+    /// <para>
+    /// Carry an <b>address</b>, never a label. A key that resolves to several assets makes
+    /// <c>LoadAssetAsync</c> load "only the first asset found" with no error [Addressables 2.7], so a
+    /// label in an <see cref="AssetId{T}"/> is a silent-wrong-asset bug. Labels are download cohorts:
+    /// pass them to <see cref="IAssetService.DownloadAsync"/> / <see cref="IAssetService.GetDownloadSizeAsync"/>.
+    /// </para>
+    /// <para>
+    /// Prefer generating these from the Addressables group data, or wrapping <c>AssetReference</c>
+    /// fields in a ScriptableObject catalog (GUID-based, so renames survive, and enumerable for preload
+    /// planning). Raw string literals at call sites are acceptable only inside this assembly's tests.
+    /// </para>
+    /// </summary>
+    public readonly struct AssetId<T> where T : UnityEngine.Object
+    {
+        public readonly string Key;
+        public AssetId(string key) { Key = key; }
+        public AssetId Untyped => new AssetId(Key);
+        public override string ToString() => Key;
+    }
+
+    /// <summary>Type-erased <see cref="AssetId{T}"/>, for list-shaped APIs (preload, download).</summary>
+    public readonly struct AssetId
+    {
+        public readonly string Key;
+        public AssetId(string key) { Key = key; }
+        public override string ToString() => Key;
+    }
+
+    /// <summary>
+    /// A borrow of an already-loaded asset. Disposing the lease drops exactly one claim taken on the
+    /// caller's behalf — never more, never someone else's.
+    /// <para>
+    /// Synchronous <see cref="IDisposable"/> is sufficient because <c>Addressables.Release</c> returns
+    /// void. Implementation and the <c>await using</c> variant: <see cref="AssetLease{T}"/>.
+    /// </para>
+    /// </summary>
+    public interface IAssetLease<out T> : IDisposable where T : UnityEngine.Object
+    {
+        /// <summary>The asset. Valid until this lease is disposed. Never store it past disposal:
+        /// a released asset becomes a <i>destroyed</i> UnityEngine.Object once its bundle unloads.</summary>
+        T Value { get; }
+    }
+
+    public interface IAssetService
+    {
+        /// <summary>
+        /// Loads (or joins an in-flight load of) one asset and takes <b>one claim</b> for the caller.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: the service owns the Addressables handle; the caller owns one claim and owes
+        /// exactly one <see cref="Release(AssetId)"/> for it — normally by handing the matching
+        /// <see cref="AcquireAsync{T}"/> lease to its scope instead. (The interface sketch in
+        /// ../references/asset-ownership.md §2 shows <c>LoadAsync</c> as "caller owes nothing" because
+        /// there the <i>scope</i> registry holds the handle. Here the registry lives inside the
+        /// service, so the caller owes the claim. Pick one convention per project; never both.)
+        /// <para>
+        /// CANCELLATION: cancels this caller's await only. The Addressables operation cannot be
+        /// cancelled in any shipped version (there is no Cancel/Abort member on AsyncOperationHandle,
+        /// 1.x–4.x); it runs to completion, and other waiters on the same key are unaffected. On
+        /// cancellation the implementation unwinds <i>this</i> caller's claim and throws
+        /// <see cref="OperationCanceledException"/>; the shared handle is not released.
+        /// </para>
+        /// <para>FAILURE: throws the operation's own exception (an <c>InvalidKeyException</c> stays an
+        /// <c>InvalidKeyException</c>). The failed handle is released by the service and the entry is
+        /// evicted — faults are never cached, so a retry can succeed.</para>
+        /// </remarks>
+        UniTask<T> LoadAsync<T>(AssetId<T> id, CancellationToken ct) where T : UnityEngine.Object;
+
+        /// <summary>
+        /// Same load, returned as a lease so the release site is unmissable.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: the caller owns the lease and MUST dispose it (one claim). Disposal is idempotent.
+        /// A lease that is never disposed is exactly the leak <c>LoadAsync</c> allows and this method
+        /// exists to prevent — but only when the lifetime is genuinely lexical. If the lifetime is a
+        /// phase, hand the lease to that phase's <see cref="IAssetScope"/> instead of holding it in a
+        /// field: a lease hoisted into a field is <c>LoadAsync</c> with extra ceremony.
+        /// <para>CANCELLATION / FAILURE: as <see cref="LoadAsync{T}"/>. No lease is produced on either
+        /// path, so there is nothing for the caller to clean up.</para>
+        /// </remarks>
+        UniTask<IAssetLease<T>> AcquireAsync<T>(AssetId<T> id, CancellationToken ct) where T : UnityEngine.Object;
+
+        /// <summary>
+        /// True if the asset is already resident, without starting any load.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: grants none. It answers "is this here right now", so gameplay can stay
+        /// synchronous and "load in Update" stops being expressible. If the caller needs the asset to
+        /// <i>stay</i> resident it must take a claim (<see cref="LoadAsync{T}"/> /
+        /// <see cref="AcquireAsync{T}"/>). Returns false for an asset whose bundle was unloaded
+        /// underneath the registry (a destroyed UnityEngine.Object compares == null).
+        /// </remarks>
+        bool TryGet<T>(AssetId<T> id, out T asset) where T : UnityEngine.Object;
+
+        /// <summary>
+        /// Instantiates one instance through <c>Addressables.InstantiateAsync(..., trackHandle: true)</c>.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: the <b>instance</b> owns its own Addressables reference — each
+        /// <c>InstantiateAsync</c> call is a unique operation with its own refcount increment
+        /// [Addressables 1.17]. Release it with <see cref="DestroyInstance"/>:
+        /// <c>trackHandle: true</c> wires the instance-&gt;handle map <c>ReleaseInstance</c> needs;
+        /// scene-unload cleanup is a separate, flag-independent mechanism that only fires for instances
+        /// already destroyed with that scene — do not rely on it
+        /// (../references/asset-ownership.md §3). <see cref="Release(AssetId)"/> does NOT apply to instances.
+        /// <para>
+        /// WHEN THIS IS THE WRONG METHOD: anything spawned often. One operation per spawn, one release
+        /// obligation per spawn, and ≥1 frame of latency. For spawn-heavy content use
+        /// <see cref="PrefabPool"/> (load once, retain one reference, <c>Object.Instantiate</c> many) —
+        /// the official recommendation for "hundreds of times per frame" [Addressables 1.14 / 1.17].
+        /// The cost of that choice is that <i>you</i> own destroy ordering.
+        /// </para>
+        /// <para>CANCELLATION: the instance may already exist when the token trips; the implementation
+        /// releases the instantiate handle, which also destroys the instance, then throws.</para>
+        /// </remarks>
+        UniTask<GameObject> InstantiateAsync(AssetId<GameObject> id, Transform parent, CancellationToken ct);
+
+        /// <summary>
+        /// Releases and destroys an instance created by <see cref="InstantiateAsync"/>.
+        /// </summary>
+        /// <remarks>
+        /// Returns false when the instance was not created by Addressables or was created with
+        /// <c>trackHandle: false</c>. The map-miss path returns false <b>with no log</b>, so ignoring
+        /// this bool leaves no signal at all. Never also call <c>Object.Destroy</c> on the instance:
+        /// <c>ReleaseInstance</c> already destroys it.
+        /// </remarks>
+        bool DestroyInstance(GameObject instance);
+
+        /// <summary>
+        /// Loads a set of assets into memory ahead of time, taking <b>one claim per id</b>.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: identical to N <see cref="LoadAsync{T}"/> calls — the caller owes one
+        /// <see cref="Release(AssetId)"/> per id (or disposes the scope that took them). This is a
+        /// <i>memory</i> operation; see <see cref="DownloadAsync"/> for the disk/network stage.
+        /// <para>PROGRESS: reported per completed item, not per byte. Byte progress for downloads comes
+        /// from <c>GetDownloadStatus()</c>, not from <c>PercentComplete</c>.</para>
+        /// <para>CONCURRENCY: the reference implementation loads sequentially on purpose. Breadth beyond
+        /// Max Concurrent Web Requests ("set this value between 2 and 4") buys queueing, not
+        /// throughput, while multiplying peak memory and in-flight handle count.</para>
+        /// </remarks>
+        UniTask PreloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress, CancellationToken ct);
+
+        /// <summary>
+        /// Bytes still to download for these keys/labels, dependencies included.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: nothing durable. The size handle is released inside the call — there is no
+        /// <c>autoReleaseHandle</c> overload for <c>GetDownloadSizeAsync</c> [Addressables 2.7], so the
+        /// implementation's try/finally is mandatory, not stylistic.
+        /// <para>Returns 0 when everything is already cached — <b>except on WebGL, where it always
+        /// returns the full AssetBundle size regardless of caching</b> [Addressables 2.5]. A download
+        /// gate that trusts a zero must special-case WebGL.</para>
+        /// </remarks>
+        UniTask<long> GetDownloadSizeAsync(IReadOnlyList<AssetId> ids, CancellationToken ct);
+
+        /// <summary>
+        /// Downloads the AssetBundles these keys/labels depend on. Loads nothing into memory.
+        /// </summary>
+        /// <remarks>
+        /// OWNERSHIP: nothing durable. The implementation releases the download handle in a finally —
+        /// "the returned handle must be released before Assets can be loaded from the downloaded
+        /// bundles", and a retained download handle keeps those bundles referenced, which is a common
+        /// cause of "peak memory doubled after we added a preload step" [Addressables 2.1 / 2.7].
+        /// <para>CANCELLATION: stops the await and the release; it does <b>not</b> stop the transfer.
+        /// The only <c>webRequest.Abort()</c> on the bundle load path is the group's
+        /// <c>Timeout</c>/<c>BundleTimeout</c>. "We cancel the download to save bandwidth" is false —
+        /// verify with a network trace, not with logs.</para>
+        /// </remarks>
+        UniTask DownloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress, CancellationToken ct);
+
+        /// <summary>
+        /// Drops one claim taken by <see cref="LoadAsync{T}"/> / <see cref="PreloadAsync"/>.
+        /// </summary>
+        /// <remarks>
+        /// Reaching zero claims does NOT unload. Refcount-zero eviction with no hysteresis is the
+        /// documented asset-churn case: release the last live asset of a bundle and immediately reload
+        /// anything from that bundle, and Unity unloads and reloads the whole bundle [Addressables
+        /// 1.22 / 2.7]. Zero-claim entries become eligible; the implementation unloads them when the
+        /// owner asks, at a phase boundary. Extra calls beyond the claims taken are ignored rather than
+        /// over-decrementing Addressables' count.
+        /// </remarks>
+        void Release(AssetId id);
+    }
+}
