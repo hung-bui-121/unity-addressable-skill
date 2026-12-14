@@ -302,41 +302,60 @@ load bundle / load asset / instantiate / warm-up) are in [addressables-runtime.m
 // Full harness: ../templates/LoadStageProbe.cs
 using System.Threading;
 using Cysharp.Threading.Tasks;
+using Stopwatch = System.Diagnostics.Stopwatch;   // alias: `using System.Diagnostics` would make `Debug` ambiguous
 using Unity.Profiling;                        // ProfilerMarker
 using UnityEngine;
 using UnityEngine.AddressableAssets;
 
-static readonly ProfilerMarker k_Download    = new ProfilerMarker("Boot/DownloadDeps");
-static readonly ProfilerMarker k_LoadAsset   = new ProfilerMarker("Boot/LoadAsset");
 static readonly ProfilerMarker k_Instantiate = new ProfilerMarker("Boot/Instantiate");
 
 // Ownership: the download handle is owned and released here. The prefab handle is handed to
 // `scope` BEFORE the first await on it, so the scope releases it however this method exits and it
 // outlives every instance (asset-ownership.md §6). The caller owns the returned GameObject.
-async UniTask<GameObject> SpawnMeasuredAsync(string key, IAssetScope scope, CancellationToken ct)
+// Measurement: a stage that contains an await is timed with a wall clock; ProfilerMarker is used
+// only for the segment with no await inside it.
+async UniTask<GameObject> SpawnMeasuredAsync(string key, IAssetScope scope, StageTimes times,
+                                             CancellationToken ct)
 {
+    ct.ThrowIfCancellationRequested();
     var dl = Addressables.DownloadDependenciesAsync(key, autoReleaseHandle: false);
-    try
+    long t0 = Stopwatch.GetTimestamp();
+    try     { await dl.ToUniTask().AttachExternalCancellation(ct); }   // owned-preempt: stops the wait,
+    finally                                                            // not the transfer
     {
-        using (k_Download.Auto())
-            await dl.ToUniTask(cancellationToken: ct);   // token cancels the await, not the transfer
+        times.Add("Boot/DownloadDeps", Stopwatch.GetTimestamp() - t0);
+        if (dl.IsValid()) Addressables.Release(dl);                    // success, failure and cancel
     }
-    finally { Addressables.Release(dl); }                // success, failure and cancel
 
     var h = Addressables.LoadAssetAsync<GameObject>(key);
-    scope.Track(h);                                      // owner assigned before any await
-    using (k_LoadAsset.Auto())
-        await h.ToUniTask(cancellationToken: ct);
-    using (k_Instantiate.Auto())
-        return Object.Instantiate(h.Result);             // the instantiate spike gets its own marker
+    scope.Track(h);                                                    // owner assigned before any await
+    t0 = Stopwatch.GetTimestamp();
+    GameObject prefab;
+    try     { prefab = await h.ToUniTask(); }                          // land-then-check
+    catch   { scope.Release(h); throw; }
+    finally { times.Add("Boot/LoadAsset", Stopwatch.GetTimestamp() - t0); }
+    ct.ThrowIfCancellationRequested();
+
+    using (k_Instantiate.Auto())                                       // synchronous: Begin and End in one frame
+        return Object.Instantiate(prefab);                             // the instantiate spike gets its own marker
 }
 ```
 
-What the three markers buy in a capture: stage attribution without Deep Profile. In the CPU **Timeline** the
-engine's own work (`Application.Integrate Assets in Background`, `AsyncUploadManager.*`, worker-thread
-decompression) appears alongside them, so "the load took 6 s" becomes "download 4.1 s, asset load 1.2 s of which
-integration was capped every frame, instantiate 0.7 s". Add one outer marker for the loading-screen total so the
-stage times are checkable against it.
+**Do not wrap an awaited span in a `ProfilerMarker`** — `using (marker.Auto()) await …;` is the obvious way to
+write the above and it is unsupported: "Any async `await` and any `yield` calls within an area marked up with
+`ProfilerMarker`'s aren't supported and log an error message in the Console, even if you use `Auto`"
+(Unity Manual, *Adding profiler markers to your code*). The sample would have to stay open across frames, and
+`Begin`/`End` must pair inside one. So the split is: wall-clock timing (`Stopwatch`, accumulated per stage —
+`StageTimes` above is any `name → ticks` accumulator; the template's `LoadStageProbe.Stage`) for the stages you
+await, and markers for the synchronous work you own (`Object.Instantiate`, a warm-up chunk — the template's
+`LoadStageProbe.Sync`).
+
+What this buys: stage attribution without Deep Profile. The awaited stages need no marker of your own in the
+capture, because in the CPU **Timeline** the engine's own work (`Application.Integrate Assets in Background`,
+`AsyncUploadManager.*`, worker-thread decompression) is already there by name; the stage times tell you which
+frames to read. So "the load took 6 s" becomes "download 4.1 s, asset load 1.2 s of which integration was capped
+every frame, instantiate 0.7 s". Time the loading screen as one outer wall-clock stage too, so the stage times
+are checkable against a total.
 
 CI gate, no window and no human (development builds only):
 

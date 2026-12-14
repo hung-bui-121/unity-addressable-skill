@@ -263,11 +263,11 @@ Handle consequences — refcount, release-while-in-flight, `IsValid()`/`IsDone` 
 
 | Tool | Await stops? | Underlying work stops? | Mechanics to remember |
 |---|---|---|---|
-| `handle.ToUniTask(..., ct)` / `WithCancellation(ct)`, defaults | yes, at the next `timing` tick (≤1 frame late) | no | `WithCancellation` is a thin forwarder to `ToUniTask`; no behavioural difference beyond defaults |
+| `handle.ToUniTask(..., ct)` / `WithCancellation(ct)`, defaults (the **polled-token** shape) | yes, at the next `timing` tick (≤1 frame late) | no | `WithCancellation` is a thin forwarder to `ToUniTask`; no behavioural difference beyond defaults. Exposed to the pooled-source cross-talk of §7.2 |
 | `..., autoReleaseWhenCanceled: true` [UniTask 2.5.2+, spelled `autoReleaseWhenCancelled` in 2.5.2 only, renamed 2.5.3] | yes | no | releases *your* reference at the moment cancellation is **observed**, in all three cancel paths, each guarded by `handle.IsValid()`. This is an ownership transfer to UniTask — a caller-side `finally { Release }` then double-releases |
 | `..., cancelImmediately: true` [UniTask 2.5.0+] | yes, **synchronously inside `cts.Cancel()`** | no | see §6.4 |
 | `ct` already cancelled at call time | yes, immediately (`UniTask.FromCanceled`) | no | **release logic is bypassed** — `ToUniTask` early-returns before it. Pre-check the token *before* creating the handle |
-| `task.AttachExternalCancellation(ct)` [renamed from `UniTask.WithCancellation` in 2.2.1] | yes | no | summary is "Ignore task result when cancel raised first": the inner task runs via `RunTask(task).Forget()` and its result **and later exceptions are discarded**. Legitimate only for waits with no resource result |
+| `task.AttachExternalCancellation(ct)` [renamed from `UniTask.WithCancellation` in 2.2.1] | yes | no | summary is "Ignore task result when cancel raised first": the inner task runs via `RunTask(task).Forget()` and its result **and later exceptions are discarded**, and cancellation is observed **synchronously inside `cts.Cancel()`** (it registers a callback, like `cancelImmediately`). Legitimate for waits with no resource result, and for a handle that already has an owner (the **owned-preempt** shape, [async-patterns.md](async-patterns.md) §3.2) |
 | `task.Timeout(ts)` / `TimeoutWithoutException(ts)` | yes (`TimeoutException` / `IsTimeout`) | no | README: "if possible, do not use these, please pass `CancellationToken`. Because `.Timeout` work from external of task, can not stop timeoutted task." It only cancels anything if you pass `taskCancellationTokenSource` — which it then `Cancel()`s **and `Dispose()`s** |
 | `task.SuppressCancellationThrow()` | yes, as a value | no | `UniTask` → `UniTask<bool>`; `UniTask<T>` → `UniTask<(bool IsCanceled, T Result)>`; faults still throw. `finally` still runs, but any `catch (OperationCanceledException)` cleanup no longer does — move it to an explicit `if (isCanceled)` branch. README: "Only suppress throws if you call directly into the most source method. Otherwise, the return value will be converted, but the entire pipeline will not suppress throws" |
 | Editor play-mode exit while polling (`cancelImmediately: false`) | **no — the await is dropped**, neither resumed nor cancelled | no | `playModeStateChanged` → runners run then `Clear()`, nulling pending items. **`finally` never runs.** This is why "release in `finally`" is necessary but not sufficient |
@@ -317,8 +317,9 @@ async UniTask PreloadAsync(object key, IProgress<float> progress, CancellationTo
     try
     {
         // progress reports handle.GetDownloadStatus().Percent [UniTask 2.5.6+], polled at `timing`.
-        // Defaults kept: cancelImmediately:false, autoReleaseWhenCanceled:false -> release stays mine.
-        await handle.ToUniTask(progress, PlayerLoopTiming.Update, ct);
+        // owned-preempt: the handle await itself is never cancelled (§7.2); the finally below owns the
+        // release, so abandoning the wait strands nothing. Runs on the canceller's stack when ct trips.
+        await handle.ToUniTask(progress, PlayerLoopTiming.Update).AttachExternalCancellation(ct);
     }
     catch (Exception ex) when (!(ex is OperationCanceledException))
     {
@@ -381,7 +382,7 @@ Behaviour a reviewer must hold in mind:
 
 **The pooled-source cross-talk hazard.** On the cancel path the source is returned to the pool **without** `handle.Completed -= completedCallback` — `TryReturn()` resets the core, nulls handle/progress/token and disposes the registration, but does not unsubscribe. The plain-`AsyncOperation` source in the same library *does* unsubscribe (`asyncOperation.completed -= continuationAction`). When the abandoned Addressables operation finally completes, it invokes `HandleCompleted` on a pooled instance that may already be serving a different load. Symptoms to look for: `await` returning the previous screen's asset; `handle.IsDone == false` immediately after `await` returned; a load that never resumes.
 
-> The source asymmetry is verified in `master`: `AddressablesAsyncExtensions.cs`'s last commit is 2024-09-24, the day 2.5.6 shipped, so the file is byte-identical across 2.5.6 – 2.5.11. The end-to-end wrong-asset outcome comes from UniTask issue #649 ("Inconsistency when using UniTask to wait Addressables LoadAsync", opened 2025-01-24, **closed as *not planned***), not from a Cysharp-confirmed defect or a test. Present it as "mechanism present in source + community report" and require a project repro before recommending a fork. Mitigations, each with a cost: don't cancel handle awaits (await to completion, then check the token and release); `cancelImmediately: true` (skips the pool-return path, §6.4); assert result identity after the await; vendor the file with the one-line unsubscribe; or move to Addressables 4.0's `ToAwaitable(ct)`.
+> The source asymmetry is verified in `master`: `AddressablesAsyncExtensions.cs`'s last commit is 2024-09-24, the day 2.5.6 shipped, so the file is byte-identical across 2.5.6 – 2.5.11. The end-to-end wrong-asset outcome comes from UniTask issue #649 ("Inconsistency when using UniTask to wait Addressables LoadAsync", opened 2025-01-24, **closed as *not planned***), not from a Cysharp-confirmed defect or a test. Present it as "mechanism present in source + community report" and require a project repro before recommending a fork. What this skill recommends instead of cancelling the handle await — the **land-then-check** and **owned-preempt** shapes, their costs, and how to grade an existing **polled-token** site — is [async-patterns.md](async-patterns.md) §3.2. The remaining options: `cancelImmediately: true` (skips the pool-return path, §6.4); vendor the file with the one-line unsubscribe (an upstream fix PR, #773, was open and unmerged as of 2026-12); or move the call site to Addressables 4.0's `ToAwaitable(ct)` (§7.3).
 
 ### 7.3 When UniTask is absent (or you want the first-party path)
 
@@ -406,7 +407,7 @@ In a UniTask codebase on Addressables 4.0+, converting **per call site** (`await
 4. Is `UniTaskScheduler.UnobservedTaskException` subscribed anywhere? If not, "where are exceptions observed?" answers to "the console, maybe".
 5. Is `PropagateOperationCanceledException` enabled in development builds? If not, cancelled-and-leaked pipelines are silent.
 6. For every `Forget()`: which named handler or `try/catch` observes failure?
-7. For every await on a handle: which token reaches it, can that token be *already cancelled* at the call site, and who releases on the cancel path — `autoReleaseWhenCanceled`, Addressables 4.0's `ToAwaitable(ct)`, or a `finally`? Exactly one of the three?
+7. For every await on a handle: which await shape is it ([async-patterns.md](async-patterns.md) §3.2), can the token be *already cancelled* at the call site, and who releases on the cancel path — an owner registry/`finally`, `autoReleaseWhenCanceled`, or Addressables 4.0's `ToAwaitable(ct)`? Exactly one of the three?
 8. Is any `UniTask`/`UniTask<T>` stored in a field, property, dictionary or list?
 9. Does any code read `.Status` / `GetAwaiter().IsCompleted` on a task it already awaited?
 10. Do timeouts use `DelayType.Realtime` (or at least `UnscaledDeltaTime`), and is there a group-level `Timeout`/`BundleTimeout` so the transfer itself can fail?

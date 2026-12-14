@@ -100,8 +100,9 @@ There is **no cancellation API on `AsyncOperationHandle` in any shipped version 
 Everything about *which* UniTask flag releases what (`autoReleaseWhenCanceled`, `cancelImmediately`, the already-cancelled-token leak, the pooled-awaiter cross-talk) is in [unitask.md](unitask.md) and [async-patterns.md](async-patterns.md). The runtime-side rule this file enforces: **register the handle with its owner on the line after creation, before the first `await`**, so ownership never depends on a continuation running.
 
 ```csharp
-// Ownership: `scope` owns the handle from creation. The await can be cancelled, dropped at
-// play-mode exit, or fail — the scope still holds the only receipt and releases at teardown.
+// Ownership: `scope` owns the handle from creation. The await can be dropped at play-mode exit,
+// or fail, or resume after the request was cancelled — the scope still holds the only receipt and
+// releases at teardown. Await shape: land-then-check (async-patterns.md §3.2).
 // Full owner implementation: ../templates/AssetScope.cs
 public static async UniTask<T> LoadOwnedAsync<T>(string key, AssetScope scope, CancellationToken ct)
     where T : UnityEngine.Object
@@ -109,15 +110,18 @@ public static async UniTask<T> LoadOwnedAsync<T>(string key, AssetScope scope, C
     ct.ThrowIfCancellationRequested();                       // never create a handle for an already-dead request
     AsyncOperationHandle<T> handle = Addressables.LoadAssetAsync<T>(key);
     scope.Track(handle);                                     // owner recorded BEFORE any await
+    T asset;
     try
     {
-        return await handle.ToUniTask(cancellationToken: ct);
+        asset = await handle.ToUniTask();                    // not cancelled: the operation cannot be stopped anyway
     }
     catch
     {
-        scope.Release(handle);                               // release failed AND cancelled operations
+        scope.Release(handle);                               // failed operations still hold a reference
         throw;                                               // "Unity releases any assets that it loaded during a failed operation"
     }
+    ct.ThrowIfCancellationRequested();                       // cancelled while loading: the scope keeps the receipt
+    return asset;                                            // and releases it at teardown
 }
 ```
 
@@ -346,7 +350,8 @@ public static async UniTask<long> PreloadAsync(object key, IProgress<float> prog
 {
     var sizeHandle = Addressables.GetDownloadSizeAsync(key);      // no autoRelease overload exists
     long bytes;
-    try { bytes = await sizeHandle.ToUniTask(cancellationToken: ct); }
+    // owned-preempt (async-patterns.md §3.2): the finally owns the handle, so the wait may be abandoned.
+    try { bytes = await sizeHandle.ToUniTask().AttachExternalCancellation(ct); }
     finally { if (sizeHandle.IsValid()) Addressables.Release(sizeHandle); }
 
     if (bytes == 0) return 0;                                     // cached ON DISK only — stages 2-5 still pending
@@ -354,7 +359,7 @@ public static async UniTask<long> PreloadAsync(object key, IProgress<float> prog
     var download = Addressables.DownloadDependenciesAsync(key, autoReleaseHandle: false);
     try
     {
-        await download.ToUniTask(progress: progress, cancellationToken: ct);
+        await download.ToUniTask(progress: progress).AttachExternalCancellation(ct);
     }
     finally
     {

@@ -122,11 +122,12 @@ async UniTask<T> RunAsync()                  // the stored value must be multi-a
 **Why it is wrong** On cancellation UniTask calls `core.TrySetCanceled(...)` and releases the handle **only if** `autoReleaseWhenCanceled == true`. By default the await stops, the operation runs to completion, refcount +1, owned by nobody. [parameter exists UniTask 2.5.2+ — spelled `autoReleaseWhenCancelled` in 2.5.2 only; ≤2.5.1 cannot release on cancel through the extension at all, so those projects must always register first]
 **Symptom in a build** Rapid navigation (open/close a screen, spam scene changes) leaks one increment per cancelled load; peak memory rises monotonically; later, a leaked handle blocks a catalog update (R2).
 **Detect** `rg -n "WithCancellation\(|ToUniTask\(" --glob "*.cs"` — every hit must pass `autoReleaseWhenCanceled: true` or be preceded by registration. `rg -n "autoReleaseWhenCanceled"` returning zero in a cancelling codebase is systemic.
-**Fix** Exactly one releaser: UniTask's `autoReleaseWhenCanceled: true`, `ToAwaitable(ct)` [Addressables 4.0.0+], or your own owner. Never two — the second throws (O2).
+**Fix** Exactly one releaser: your own owner (preferred), UniTask's `autoReleaseWhenCanceled: true`, or `ToAwaitable(ct)` [Addressables 4.0.0+]. Never two — the second throws (O2). With an owner in place, do not cancel the handle await at all (C4):
 ```csharp
 var handle = Addressables.LoadAssetAsync<GameObject>(key);   // handle exists now
 scope.Track(handle);                                         // owner assigned before any await
-var prefab = await handle.ToUniTask(cancellationToken: ct);  // cancel stops the await only
+var prefab = await handle.ToUniTask();                       // land-then-check: not cancelled
+ct.ThrowIfCancellationRequested();                           // the scope still holds the receipt
 ```
 **See** [unitask.md](unitask.md) §6 · [async-patterns.md](async-patterns.md) §3 · [asset-ownership.md](asset-ownership.md) §1
 
@@ -140,8 +141,11 @@ var prefab = await handle.ToUniTask(cancellationToken: ct);  // cancel stops the
 ct.ThrowIfCancellationRequested();            // BEFORE the handle exists — nothing to leak yet
 var handle = Addressables.LoadAssetAsync<T>(key);
 registry.Track(handle);                       // registry.Release() untracks + IsValid()-guarded release
-try   { return await handle.ToUniTask(cancellationToken: ct); }
-catch { registry.Release(handle); throw; }    // one owner covers cancel AND failure
+T asset;
+try   { asset = await handle.ToUniTask(); }   // land-then-check: no token on the handle await (C4)
+catch { registry.Release(handle); throw; }    // failed operations release too
+ct.ThrowIfCancellationRequested();            // cancelled meanwhile: the registry still owns it
+return asset;
 ```
 **See** [unitask.md](unitask.md) §6 · [async-patterns.md](async-patterns.md) §3
 
@@ -153,12 +157,12 @@ catch { registry.Release(handle); throw; }    // one owner covers cancel AND fai
 **Fix** Two-phase, awaited teardown: **cancel → drain the in-flight set → release → dispose**. Track in-flight tasks in a set and `await UniTask.WhenAll(inflight)` with `SuppressCancellationThrow()` before releasing.
 **See** [async-patterns.md](async-patterns.md) §3 · [templates/AssetScope.cs](../templates/AssetScope.cs)
 
-### C4 — Treat a cancelled Addressables await as suspect on UniTask 2.5.2–2.5.11
-**Smell** High-frequency cancellation of handle awaits (list scrolling, spawn/despawn churn, fast UI navigation) with the default `cancelImmediately: false`.
-**Why it is wrong** The pooled `AsyncOperationHandleConfiguredSource<T>` returns to the pool while the abandoned operation still holds its `Completed` subscription; the stale callback can resolve a *later* unrelated await with the older asset, or leave it never resuming (UniTask issue #649). [present 2.5.2 → 2.5.11 and master; mechanism source-verified, repro conditions are the reporter's]
+### C4 — Do not pass the token to the handle await on UniTask 2.5.2–2.5.11
+**Smell** `handle.ToUniTask(cancellationToken: ct)` / `WithCancellation(ct)` (the **polled-token** shape) anywhere a cancel can be followed by another load of the same type: list scrolling, spawn/despawn churn, fast UI navigation, timeout-then-retry.
+**Why it is wrong** The pooled `AsyncOperationHandleConfiguredSource<T>` returns to the pool while the abandoned operation still holds its `Completed` subscription; when that operation lands, the stale callback resolves a *later* unrelated await of the same `T` with the older result, or leaves it never resuming (UniTask issue #649, closed *not planned*, unfixed). [present 2.5.2 → 2.5.11 and master; mechanism read from source, end-to-end repro is the reporter's]
 **Symptom in a build** "Sometimes the prefab/icon from the previous screen appears"; `handle.IsDone == false` immediately after the await returned. Intermittent, load-order dependent.
 **Detect** In dev builds, after every handle await assert `handle.IsDone` and assert the returned asset's identity against the requested key.
-**Fix** Pick one from [async-patterns.md](async-patterns.md) §3.2 and state its cost; reproduce before recommending a fork.
+**Fix** Own the handle first, then use **land-then-check** (await uncancelled, re-check the token) — or **owned-preempt** (`.AttachExternalCancellation(ct)`) where the wait must stop now. Shapes, costs and grading: [async-patterns.md](async-patterns.md) §3.2. Patching the vendored UniTask file (unsubscribe on the cancel path) is the alternative; reproduce before recommending a fork.
 **See** [unitask.md](unitask.md) §7 · [sources.md](sources.md) §6
 
 ### C5 — Give timeouts an unscaled clock and a transport-level partner
@@ -190,7 +194,7 @@ catch { registry.Release(handle); throw; }    // one owner covers cancel AND fai
 **Why it is wrong** Both abandon the inner task by design: its result **and** its later exception are discarded, so the handle it created is unreachable and nothing can release it. [UniTask 2.x, source-verified]
 **Symptom in a build** A guaranteed leak per timeout/cancel plus swallowed inner failures — invisible on the happy path.
 **Detect** `rg -n "AttachExternalCancellation|\.Timeout\(|TimeoutWithoutException" --glob "*.cs"`; check whether the awaited expression produces a resource.
-**Fix** Thread a real `CancellationToken` into the load. Reserve `AttachExternalCancellation` for waits with no resource result — including the *shared-load* case, where it correctly cancels one requester's await without touching the shared operation.
+**Fix** Thread a real `CancellationToken` into the load method. `AttachExternalCancellation` is correct only where abandoning the wait strands nothing: a wait with no resource result, or a handle that already has an owner before the await (the **owned-preempt** shape — including the *shared-load* case, where it cancels one requester's await without touching the shared operation). It observes cancellation synchronously inside `cts.Cancel()`, so C6's canceller's-stack rule applies to it too.
 **See** [async-patterns.md](async-patterns.md) §3.3 · [asset-ownership.md](asset-ownership.md) §5
 
 ---
@@ -380,7 +384,7 @@ foreach (var key in keys)
 {
     var h = Addressables.LoadAssetAsync<T>(key);
     scope.Track(h);                                    // scope teardown releases whatever landed,
-    tasks.Add(h.ToUniTask(cancellationToken: ct));     // regardless of which sibling threw
+    tasks.Add(h.ToUniTask());                          // regardless of which sibling threw (no token: C4)
 }
 await UniTask.WhenAll(tasks);
 ```
@@ -391,7 +395,7 @@ await UniTask.WhenAll(tasks);
 **Why it is wrong** Losers keep running; their handles are created after the race resolved and are unreachable. A *failing* loser can also win the race and surface its exception as if the winner failed. [UniTask 2.x]
 **Symptom in a build** A leak per race plus misattributed errors.
 **Detect** `rg -n "WhenAny" --glob "*.cs"` — look for a linked CTS cancelled after the race and a release path for late results.
-**Fix** One linked `CancellationTokenSource` for all branches, cancelled after `WhenAny` returns, and still release whatever the losers produce (`autoReleaseWhenCanceled: true`, or registration up front).
+**Fix** One linked `CancellationTokenSource` for all branches, cancelled after `WhenAny` returns, and still release whatever the losers produce (registration up front; `autoReleaseWhenCanceled: true` only covers the polled-token shape, which C4 rules out here — a race is cancel-then-reuse by construction).
 **See** [async-patterns.md](async-patterns.md) §2 · [unitask.md](unitask.md) §4
 
 ---

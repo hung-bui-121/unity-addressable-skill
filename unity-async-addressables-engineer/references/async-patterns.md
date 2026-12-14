@@ -47,7 +47,7 @@ produces. Downloading is not loading; loading is not instantiating; instantiatin
 | # | Stage | Representative API (details: [addressables-runtime.md](addressables-runtime.md)) | Failure shape | Cancel semantics | Progress currency | Owner of the product |
 |---|---|---|---|---|---|---|
 | 1 | Initialize | `Addressables.InitializeAsync()` | catalog/host unreachable → hard-fail the boot | no useful cancel; retry instead | none (report "preparing") | none (no asset handle to own) |
-| 2 | Catalog check / update | `CheckForCatalogUpdates` → `UpdateCatalogs` | network; a stale `LoadContentCatalogAsync` handle makes the update serve a cached op | cancel = skip the update, keep the old catalog | none | catalog handles — release or `autoReleaseHandle: true` (see [remote-content.md](remote-content.md)) |
+| 2 | Catalog check / update | `CheckForCatalogUpdates` → `UpdateCatalogs` | network; a stale `LoadContentCatalogAsync` handle makes the update serve a cached op | cancelling the **check** = keep the old catalog; an `UpdateCatalogs` that has started cannot be skipped — abandoning its await does not abort the swap, so await it to completion ([remote-content.md](remote-content.md) §3.4) | none | catalog handles — release or `autoReleaseHandle: true` (see [remote-content.md](remote-content.md)) |
 | 3 | Size / consent gate | `GetDownloadSizeAsync(key)` → `AsyncOperationHandle<long>` (Result = bytes still needed) | 0 bytes is a legitimate answer; on **WebGL it always returns the full bundle size regardless of caching** `[Addressables 2.5 doc]` | cancel = do not enter content | bytes (one number, not a bar) | the size handle — release it |
 | 4 | Download | `DownloadDependenciesAsync(key, autoReleaseHandle: false)` + `handle.GetDownloadStatus()` | retryable network class; bytes already fetched stay in cache at bundle granularity | await stops; **transfer does not** (A1) — the only abort lever is the group's `Request Timeout` | `DownloadedBytes / TotalBytes` | the download handle — release after reading `Result` |
 | 5 | Load | `LoadAssetAsync<T>` / `LoadAssetsAsync` | `InvalidKeyException` = build/programmer error, not retryable; `LoadAssetsAsync` can partially fail | await stops; op completes and refcounts anyway | count (n of m keys) | the asset handles — scope/lease/registry |
@@ -127,13 +127,15 @@ async UniTask RunAsync(string label, IAssetScope scope, Action<float> ui, Cancel
 
     var sizeHandle = Addressables.GetDownloadSizeAsync(label);              // stage 3
     long bytes;
-    try     { bytes = await sizeHandle.ToUniTask(cancellationToken: ct); }
+    // owned-preempt (§3.2): the finally below owns the handle, so the wait may be abandoned safely.
+    try     { bytes = await sizeHandle.ToUniTask().AttachExternalCancellation(ct); }
     finally { if (sizeHandle.IsValid()) Addressables.Release(sizeHandle); } // this handle is mine
 
     if (bytes > 0 && !await consent.AskAsync(bytes, ct)) return;            // gate, not a spinner
-
+                                                                            // bytes == 0: nothing to fetch,
+                                                                            // but stages 5-8 still run
     var dl = Addressables.DownloadDependenciesAsync(label, autoReleaseHandle: false); // stage 4
-    try     { await dl.ToUniTask(progress: dlProgress, cancellationToken: ct); }
+    try     { await dl.ToUniTask(progress: dlProgress).AttachExternalCancellation(ct); }
     finally { if (dl.IsValid()) Addressables.Release(dl); }                 // release after reading Result
 
     await LoadAllAsync(label, scope, loadStep, ct);                         // stage 5: scope owns the handles
@@ -223,11 +225,11 @@ async UniTask PreloadAsync(IReadOnlyList<string> keys, int degree,
         {
             var i = Interlocked.Increment(ref next);         // all workers run on the PlayerLoop;
             if (i >= keys.Count) return;                     // Interlocked is cheap insurance, not required
-            ct.ThrowIfCancellationRequested();               // BEFORE creating the handle — see §3.3
+            ct.ThrowIfCancellationRequested();               // BEFORE creating the handle — see §3.2
             var h = Addressables.LoadAssetAsync<GameObject>(keys[i]);
             scope.Track(h);                                  // owner assigned: no await, no throw between (A2)
-            await h.ToUniTask(cancellationToken: ct);        // autoReleaseWhenCanceled stays false: scope owns it
-        }
+            await h.ToUniTask();                             // land-then-check (§3.2): the await is not
+        }                                                    // cancelled; the loop's token check stops the next start
     }
 }
 ```
@@ -274,7 +276,7 @@ Linking rules that bite:
 
 ```
 t0  var h = Addressables.LoadAssetAsync<Sprite>(key);   // operation queued; refcount 1 (+1 self-ref)
-t1  await h.ToUniTask(cancellationToken: ct);           // waiter attached
+t1  await h.ToUniTask(cancellationToken: ct);           // waiter attached (the polled-token shape, no owner)
 t2  user closes the screen -> cts.Cancel()
 t3  next Update tick: MoveNext() sees IsCancellationRequested
       -> if (autoReleaseWhenCanceled && h.IsValid()) Addressables.Release(h);
@@ -284,7 +286,8 @@ t5  the operation completes, refcount stays >= 1, the asset and its bundle are r
 t6  nobody holds the handle -> leak until the process ends
 ```
 
-Correct handling is a choice of **exactly one** owner of the cancel-path release, and saying which:
+Correct handling is a choice of **exactly one** owner of the cancel-path release, and saying which (with
+the **land-then-check** shape below the await is never cancelled, so only the second row applies):
 
 | Owner of release on cancel | Use when | Do not also |
 |---|---|---|
@@ -301,23 +304,44 @@ Two traps that make "I passed the flag" insufficient:
   `[UniTask 2.5.2 → 2.5.11 and master]` (issue #684, opened 2025-10-19, closed as *not planned* — do not
   expect an upstream fix). Fix: `ct.ThrowIfCancellationRequested()` *before*
   creating the handle, and keep release in the owner regardless.
-- **Pooled-awaiter cross-talk after a cancelled Addressables await.** The cancel path returns the pooled
-  source to the pool **without** `handle.Completed -= completedCallback` (the plain `AsyncOperation` source
-  in the same library does unsubscribe). A later await using the recycled instance can be resolved by the
-  abandoned operation — symptoms: the wrong asset for a key, `handle.IsDone == false` right after `await`
-  returned, or a load that never resumes. Source-verified mechanism plus a community report (issue #649,
-  opened 2025-01-24, **closed as *not planned***), not a Cysharp-confirmed defect; present
-  `[UniTask 2.5.2 → 2.5.11 — the file's last commit is 2024-09-24, so it is identical across 2.5.6 – 2.5.11]`.
-  Require a repro before recommending a fork. Mitigations, each with a cost: do not cancel the handle await at all (await it, then check the token
-  and release); `cancelImmediately: true` (skips the pool-return path, costs one source object per
-  cancellation and runs your continuation on the canceller's stack); or migrate that call site to
-  Addressables 4.0's `ToAwaitable(ct)`.
+- **Pooled-awaiter cross-talk after a cancelled Addressables await.** The polled cancel path
+  (`MoveNext` sees the token) completes the source and `GetResult` returns it to the pool **without**
+  `handle.Completed -= completedCallback` (the plain `AsyncOperation` source in the same library does
+  unsubscribe). The abandoned operation is still running; when it lands it calls `HandleCompleted` on an
+  instance that may already be serving a *different* await of the same `T`, which then unsubscribes from
+  the new handle and resolves with the old operation's result. Symptoms: the wrong asset for a key,
+  `handle.IsDone == false` right after `await` returned, or a load that never resumes. The mechanism is
+  read directly from `AddressablesAsyncExtensions.cs` `[UniTask 2.5.11; the file is unchanged since
+  2024-09-24, so identical across 2.5.6 – 2.5.11]`; the end-to-end report is issue #649 (opened
+  2025-01-24, **closed as *not planned*** by the stale bot — not fixed, and not a Cysharp-confirmed
+  defect). The interleaving it needs is ordinary: screen A's `Sprite` loads are cancelled, screen B starts
+  `Sprite` loads before A's operations land; or a download await times out and the retry starts while the
+  first transfer is still running.
 
-`cancelImmediately: true` deserves an explicit review note wherever it appears: cancellation is observed
-inside `cts.Cancel()`, so your `catch`/`finally` — including `Addressables.Release` — runs on the
-canceller's stack and thread. Cancelling from `OnDestroy` runs release code during destruction; cancelling
-from a worker thread calls Addressables (main-thread API) off the main thread. Default polled cancellation
-costs up to one frame of latency and buys main-thread, known-phase observation.
+**The await shape.** Ownership decides who releases; the *shape of the await* decides when cancellation is
+observed and whether the cross-talk above can happen. Name the shape in every review and in every snippet
+you emit — these four names are used throughout this skill:
+
+| Shape | Code | Cancellation observed | Cross-talk `[UniTask ≤ 2.5.11]` | Precondition / cost |
+|---|---|---|---|---|
+| **land-then-check** — default for an asset load whose handle already has an owner | `var a = await h.ToUniTask();` then `ct.ThrowIfCancellationRequested();` | when the operation lands, on the PlayerLoop | immune — the handle await is never cancelled | cancel latency is the rest of the load, and it cannot pre-empt a hung transfer (that is the group's `Request Timeout`). Costs nothing at teardown: §3.4 already drains to exactly this point. The owner releases |
+| **owned-preempt** — when the *wait* must stop now: a stage timeout, a retry loop, one requester of a shared load | `await h.ToUniTask().AttachExternalCancellation(ct);` | synchronously, inside `cts.Cancel()` | immune — the inner await runs to completion and returns its source normally | legal **only** when the handle is owned before the await (a registry, or the enclosing `finally`); otherwise it is the abandoned-load leak. Your `catch`/`finally` run on the canceller's stack and thread; one unpooled source and one token registration per await |
+| **polled-token** | `await h.ToUniTask(cancellationToken: ct);` | next `timing` tick (≤ 1 frame late) | **exposed** | what most codebases have. A finding by default — see below |
+| **immediate-token** | `…ToUniTask(cancellationToken: ct, cancelImmediately: true)` | synchronously, inside `cts.Cancel()` | immune — a source cancelled this way is deliberately not returned to the pool | canceller's-stack rule; one source object lost per cancellation `[flag: UniTask 2.5.0+, reliable 2.5.6+]` |
+
+How to grade a **polled-token** site on UniTask ≤ 2.5.11: **P1** when the surrounding code allows "cancel,
+then another await of the same `T` while the first operation is still in flight" (fast UI navigation, list
+scrolling, spawn churn, timeout-then-retry); **P2** otherwise, with the mechanism stated. It stops being a
+finding only when the project's UniTask copy unsubscribes on the cancel path — check the vendored file's
+`MoveNext` cancel branch for `Completed -=` (an upstream fix, PR #773, was open and unmerged when this was
+last verified, 2026-12). Addressables 4.0's `ToAwaitable(ct)` is a different mechanism with its own
+ownership rule ([unitask.md](unitask.md) §7.3), not a fifth shape.
+
+Both synchronous shapes (**owned-preempt**, **immediate-token**) deserve an explicit review note wherever
+they appear: cancellation is observed inside `cts.Cancel()`, so your `catch`/`finally` — including
+`Addressables.Release` — runs on the canceller's stack and thread. Cancelling from `OnDestroy` runs release
+code during destruction; cancelling from a worker thread calls Addressables (main-thread API) off the main
+thread. **land-then-check** and **polled-token** observe on the PlayerLoop, at a known phase.
 
 ### 3.3 When a shared in-flight load is cancelled by one of several requesters
 
@@ -353,8 +377,7 @@ invalidated handles; disposing the registry before draining leaves the drain wit
 public async UniTask DisposeAsync()   // ../templates/AssetScope.cs
 {
     cts.Cancel();                     // 1. stop the waiters. The operations keep running (A1).
-    cts.Dispose();
-
+                                      //    Do NOT dispose the CTS yet: child scopes are linked to its token.
     // 2. drain: wait for every tracked op to land, so no completion callback races the release.
     //    NOTE: this token must NOT be the one we just cancelled.
     await UniTask.WaitUntil(handles, static hs => AllDone(hs),   // state overload: no closure [UniTask 2.5.7+]
@@ -363,6 +386,7 @@ public async UniTask DisposeAsync()   // ../templates/AssetScope.cs
     // 3. release: exactly one release per handle, then forget them.
     foreach (var h in handles) if (h.IsValid()) Addressables.Release(h);
     handles.Clear();                  // 4. now the registry can go
+    cts.Dispose();                    // 5. last, as in the template
 }
 static bool AllDone(List<AsyncOperationHandle> hs)
 {   // IsDone is `!IsValid() || InternalOp.IsDone` — a released handle reports done, which is what we want here
@@ -463,9 +487,13 @@ genuine "stop the transfer" lever `[mirror source, 4.0.1]`.
   `DelayType.DeltaTime` is scaled time**, so a download timeout never fires while `Time.timeScale == 0`
   (pause menu, cutscene freeze) `[UniTask 2.x]`. In the Editor while not playing, these timers silently
   switch to `Realtime`, so edit-mode behaviour is not evidence.
-- Do **not** use `UniTask.Timeout` / `TimeoutWithoutException` on an Addressables load: it races the task
+- Do **not** use `UniTask.Timeout` / `TimeoutWithoutException` on a load *method*: it races the task
   from outside (`WhenAny` with a delay) and cannot stop the inner work, leaving an orphaned load *and* an
-  orphaned handle. Cysharp's own guidance is to pass a `CancellationToken` instead.
+  orphaned handle. Cysharp's own guidance is to pass a `CancellationToken` instead — thread it into the
+  method, and let the method decide the await shape (§3.2) once the handle has an owner.
+- A timeout that is followed by a retry is the textbook interleaving for the pooled-source cross-talk
+  (§3.2): the timed-out transfer is still running when the retry's await starts. Timeout-guarded handle
+  awaits use the **owned-preempt** shape, never **polled-token**.
 - `TimeoutController` holds a single timer, so one instance supports one in-flight operation; sharing it
   across concurrent loads makes timeouts land on the wrong request. Source-verified, not inferred:
   `TimeoutController.cs` declares exactly one `timeoutSource`, one optional `linkedSource` and one
@@ -487,7 +515,7 @@ async UniTask DownloadWithRetryAsync(object key, int maxAttempts, IProgress<floa
     {
         ct.ThrowIfCancellationRequested();                                  // never enter with a dead token
         var h = Addressables.DownloadDependenciesAsync(key, autoReleaseHandle: false);
-        try { await h.ToUniTask(progress: p, cancellationToken: ct); return; }
+        try { await h.ToUniTask(progress: p).AttachExternalCancellation(ct); return; }   // owned-preempt
         catch (Exception ex) when (!(ex is OperationCanceledException) && attempt < maxAttempts)
         { log.Warn($"download attempt {attempt} failed: {key}", ex); }      // typed exception preserved
         finally { if (h.IsValid()) Addressables.Release(h); }               // one owner, every path
@@ -528,7 +556,8 @@ Full entries — symptom, why wrong, detection, fix — are in [pitfalls.md](pit
 | `WaitForCompletion()` in an async pipeline | completes **all** active load operations, not just yours; forbidden for remote content; unsupported on WebGL; documented deadlocks | is the content provably local and already `Active`? |
 | stored/cached `UniTask<T>` re-awaited | single-await; throws, or (worse) silently resolves against a recycled source | should this be `AsyncLazy` (+ fault eviction), `UniTaskCompletionSource<T>`, `Preserve()`, or the handle? |
 | per-frame allocation in the loading loop | `params` arrays at `WhenAll(a,b,c)` call sites, a fresh `IProgress` per item, closures in worker lambdas, `Progress.Create` per load | measured in a Release-code-optimised player build, or from an Editor screenshot? |
-| `AttachExternalCancellation` / `.Timeout()` wrapped around a load that returns the asset | the inner result is discarded by design → guaranteed unowned handle | can a real `CancellationToken` be threaded into the load instead? |
+| `AttachExternalCancellation` / `.Timeout()` wrapped around a load *method* that creates the handle and returns the asset | the inner result is discarded by design → guaranteed unowned handle | can a real `CancellationToken` be threaded into the method, so the handle is owned before the await (§3.2 **owned-preempt**)? |
+| `handle.ToUniTask(cancellationToken: ct)` / `WithCancellation(ct)` on UniTask ≤ 2.5.11 | **polled-token**: a cancelled await can resolve a later await of the same type with the wrong result (§3.2) | can a cancel here be followed by another load of the same `T` while this one is in flight? |
 | `catch (Exception)` around a load | swallows OCE, corrupts ownership state, discards the typed Addressables exception | is the filter `when (!(ex is OperationCanceledException))` present, and is release in `finally`? |
 
 ---
@@ -546,9 +575,9 @@ ever reach 100% before activation? Is there a size/consent gate at all for remot
 What is `Application.backgroundLoadingPriority` during this flow? Was peak memory measured both ways? Which
 item is on the critical path, and is it first?
 
-**Cancellation.** Which token reaches each await, and what cancels it? Can that token already be cancelled
-at the call site? Who releases on the cancel path — and is it exactly one owner? Is the handle registered
-with an owner on the line after creation? Does any code assume cancellation stops a download or saves
+**Cancellation.** Which token bounds each load, what cancels it, and which await shape observes it (§3.2)?
+Can that token already be cancelled at the call site? Who releases on the cancel path — and is it exactly
+one owner? Is the handle registered with an owner on the line after creation? Does any code assume cancellation stops a download or saves
 bandwidth (it does not — the bytes are still fetched)? Is `cancelImmediately: true` used, and if so, who
 calls `Cancel()`, from which callback, on which thread?
 

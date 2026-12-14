@@ -225,7 +225,7 @@ public static async UniTask<bool> UpdateCatalogsAsync(CancellationToken ct)
     List<string> stale;
     try
     {
-        var ids = await check.ToUniTask(cancellationToken: ct);
+        var ids = await check.ToUniTask().AttachExternalCancellation(ct);   // owned-preempt: the finally owns it
         stale = ids == null ? null : new List<string>(ids);      // copy out before we release the handle
     }
     finally { if (check.IsValid()) Addressables.Release(check); }
@@ -234,7 +234,8 @@ public static async UniTask<bool> UpdateCatalogsAsync(CancellationToken ct)
 
     // autoCleanBundleCache drops bundles the new catalogs no longer reference [Addressables 1.19.4+]
     var update = Addressables.UpdateCatalogs(autoCleanBundleCache: true, catalogs: stale, autoReleaseHandle: false);
-    try { await update.ToUniTask(cancellationToken: ct); }       // cancelling does NOT abort the swap
+    try { await update.ToUniTask(); }                            // NOT cancellable: abandoning the await would
+                                                                 // not abort the swap, only hide it
     finally { if (update.IsValid()) Addressables.Release(update); }
     return true;
 }
@@ -395,7 +396,7 @@ public async UniTask<Preflight> PreflightAsync(object key, CancellationToken ct)
 {
     var size = Addressables.GetDownloadSizeAsync(key);            // no autoReleaseHandle overload exists
     long wire;
-    try { wire = await size.ToUniTask(cancellationToken: ct); }
+    try { wire = await size.ToUniTask().AttachExternalCancellation(ct); }
     finally { if (size.IsValid()) Addressables.Release(size); }    // release on success, failure and cancel
 
     if (wire == 0) return Preflight.NothingToDownload;             // ON DISK only; stages 2-5 still pending

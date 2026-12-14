@@ -115,7 +115,10 @@ public interface IAssetService
     bool TryGet<T>(AssetId<T> id, out T asset) where T : Object;
 
     UniTask<GameObject> InstantiateAsync(AssetId<GameObject> id, Transform parent, CancellationToken ct);
-    UniTask PreloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress, CancellationToken ct);
+    // Typed on purpose: preloading an address as UnityEngine.Object and later asking for it as Sprite
+    // are two different loads (the main asset at a sprite's address is a Texture2D).
+    UniTask PreloadAsync<T>(IReadOnlyList<AssetId<T>> ids, IProgress<float> progress, CancellationToken ct)
+        where T : Object;
     UniTask<long> GetDownloadSizeAsync(IReadOnlyList<AssetId> ids, CancellationToken ct);
 }
 
@@ -123,6 +126,8 @@ public interface IAssetService
 // unless its teardown must await something (a scene unload, a drain of in-flight loads).
 public interface IAssetLease<out T> : IDisposable where T : Object { T Value { get; } }
 ```
+
+Where teardown *does* await — a scope draining its in-flight loads, a lease over a loaded scene — `await using` works with a `UniTask`-returning `DisposeAsync()`: C# binds `await using` by pattern, and UniTask also ships `IUniTaskAsyncDisposable { UniTask DisposeAsync(); }` for when an interface is wanted. Neither needs `System.IAsyncDisposable` (compile-checked against UniTask 2.5.11; [../templates/AssetScope.cs](../templates/AssetScope.cs) is the worked case).
 
 Two conventions are defensible and this sketch shows one: here the *scope* registry holds the handle, so `LoadAsync`'s caller owes nothing. In [../templates/IAssetService.cs](../templates/IAssetService.cs) the registry lives inside the service, so the caller owes one claim and normally hands the `AcquireAsync` lease to its scope. Pick one per project; never both.
 
@@ -133,6 +138,7 @@ Things to insist on in review:
 - **`TryGet` is what kills "load in `Update`"**: gameplay can only obtain assets that are already resident, so per-frame loading stops being expressible.
 - **Download and load are separate methods** because they are separate stages ([remote-content.md](remote-content.md)).
 - **`IProgress<float>`, not a callback** — `ToUniTask` accepts `IProgress<float>` natively.
+- **The registry key is (address, type), not the address.** `LoadAssetAsync<Sprite>(a)` and `LoadAssetAsync<Texture2D>(a)` are different operations with different results; a cache keyed by the string alone hands the second requester the first requester's object, or a failed cast.
 
 The canonical load body, with I1 visible:
 
@@ -140,19 +146,18 @@ The canonical load body, with I1 visible:
 // Inside the service. _registry is the only code that calls Addressables.Release.
 public async UniTask<T> LoadAsync<T>(AssetId<T> id, CancellationToken ct) where T : Object
 {
-    ct.ThrowIfCancellationRequested();            // an already-cancelled token makes UniTask return
-                                                  // UniTask.FromCanceled *before* any release logic
-                                                  // runs (UniTask issue #684, open 2.5.2 -> 2.5.11)
+    ct.ThrowIfCancellationRequested();            // never create a handle for a request that is already dead
     var handle = Addressables.LoadAssetAsync<T>(id.Key);
     _registry.Track(id.Key, handle);              // owner assigned; no await, nothing throwable, in between
-    return await handle.ToUniTask(cancellationToken: ct);
-    // autoReleaseWhenCanceled stays false ON PURPOSE: the registry owns this reference.
-    // If the registry did NOT own it, this line would need autoReleaseWhenCanceled: true
-    // (spelled autoReleaseWhenCancelled in UniTask 2.5.2 only; absent <= 2.5.1).
+    T asset;
+    try   { asset = await handle.ToUniTask(); }   // land-then-check: the handle await is never cancelled
+    catch { _registry.Release(id.Key); throw; }   // failed operations hold a reference too; never cache a fault
+    ct.ThrowIfCancellationRequested();            // cancelled while loading: the registry keeps the receipt
+    return asset;
 }
 ```
 
-Cancelled Addressables awaits have a known upstream hazard (pooled awaiter keeps a stale `Completed` subscription, UniTask issue #649, unfixed through 2.5.11); the mitigation menu belongs to [async-patterns.md](async-patterns.md). Its ownership-side implication is the one that matters here: **ownership must never depend on a continuation running.**
+The await shape is **land-then-check** ([async-patterns.md](async-patterns.md) §3.2): passing the token to the handle await instead (`ToUniTask(cancellationToken: ct)`, the **polled-token** shape) is exposed to the pooled-awaiter cross-talk on UniTask ≤ 2.5.11 (issue #649, closed *not planned*, unfixed), and without a registry it would also need `autoReleaseWhenCanceled: true` — a flag that is spelled `autoReleaseWhenCancelled` in 2.5.2 only, absent ≤ 2.5.1, and bypassed when the token is already cancelled at call time (issue #684, closed *not planned*, unfixed). The ownership-side implication is the one that matters here: **ownership must never depend on a continuation running.**
 
 **Detection.** `rg -l "UnityEngine\.AddressableAssets|UnityEngine\.ResourceManagement" --glob "*.cs"` — the file list should be contained in the asset-service assembly. Better than review: put `Addressables` behind an asmdef that gameplay assemblies do not reference, so the compiler enforces the boundary. Then `rg -n "CancellationToken\.None|default\(CancellationToken\)" --glob "*.cs"` to find loads with no lifetime.
 
@@ -473,8 +478,8 @@ Probe the project's versions before answering anything below — procedure in [s
 | `AssetReference.OperationHandle` public | **1.14.2+** — changelog "Made the AsyncOperationHandle in AssetReference public." is under 1.14.2, and the property is on the @1.14 API page but not the @1.13 one | before that, code cannot inspect or re-acquire the reference an `AssetReference` cached |
 | `AsyncOperationHandle.IsWaitingForCompletion` | a **static** flag, `public` 1.20.0 → 3.1.0, **removed at 4.0.1**, and never assigned on Unity 2021.1+ (`#if !UNITY_2021_1_OR_NEWER`) | not usable as a "someone is sync-waiting" signal on any modern combination; do not build ownership diagnostics on it |
 | `autoReleaseWhenCanceled` parameter | **UniTask 2.5.2+**; spelled `autoReleaseWhenCancelled` in **2.5.2 only**; absent **≤ 2.5.1** | on ≤2.5.1 there is no release-on-cancel at all — register the handle before awaiting, always |
-| `autoReleaseWhenCanceled` ignored when the token is already cancelled (issue #684) | UniTask **2.5.2 → 2.5.11** and master | cancel storms (fast UI navigation) leak unless the code pre-checks the token *and* keeps a `finally`/registry |
-| Pooled-awaiter stale `Completed` subscription after a cancelled Addressables await (issue #649) | UniTask **2.5.2 → 2.5.11** and master | prefer not cancelling the Addressables await at all in a shared-load path (§5) |
+| `autoReleaseWhenCanceled` ignored when the token is already cancelled (issue #684) | UniTask **2.5.2 → 2.5.11** and master (issue closed *not planned*; unfixed) | cancel storms (fast UI navigation) leak unless the code pre-checks the token *and* keeps a `finally`/registry |
+| Pooled-awaiter stale `Completed` subscription after a cancelled Addressables await (issue #649) | UniTask **2.5.2 → 2.5.11** and master (issue closed *not planned*; unfixed) | never cancel the handle await itself: **land-then-check** for owned loads, **owned-preempt** where the wait must stop ([async-patterns.md](async-patterns.md) §3.2); the shared-load path (§5) is the second of those |
 | `destroyCancellationToken`, `Application.exitCancellationToken` | **Unity 2022.2+** | below that, `this.GetCancellationTokenOnDestroy()` (which for GameObjects adds a hidden trigger component) |
 | `UnityEngine.Pool` (`ObjectPool<T>`) | **Unity 2021.1+** | otherwise a hand-rolled pool, with the same ordering rules |
 | Addressables Profiler module | Unity **2021+**, detailed **2022.2+**; 1.x projects use the Event Viewer (needs **Send Profiler Events** + a new content build) | how you prove a leak differs by version |
@@ -486,8 +491,6 @@ Probe the project's versions before answering anything below — procedure in [s
 Not unverified any more: repeated `LoadAssetAsync` calls on one address **do** share a single operation. "If you call `LoadAssetAsync` three times with the same address, you will get three different instances of an `AsyncOperationHandle` struct back, all referencing the same underlying operation. That operation has a ref-count of three for the corresponding Asset." [verified verbatim on the @1.14 and @1.17 `MemoryManagement.html` pages; the restructured 2.x `memory-assets.html` dropped it, so cite 1.x].
 
 > Unverified: whether that sharing extends to **concurrent, still-pending** loads of the same key, as opposed to a second load issued after the first completed. No fetched page addresses two concurrently pending requests. Verify for your version by loading the same key twice in one frame under **Use Existing Build** and reading the Handles column in the Addressables Profiler module.
-
-> Unverified: whether `await using` will bind to a lease whose `DisposeAsync()` returns `UniTask` without `System.IAsyncDisposable` in your project's API Compatibility Level. Verify by compiling a one-line spike, or check Project Settings → Player → API Compatibility Level. The design above avoids the question by making the lease `IDisposable`, which is sufficient because `Addressables.Release` is synchronous.
 
 > Unverified: what happens to in-flight loads and downloads when a mobile app is backgrounded (row 11 of the interrogation). The research notes cover editor play-mode exit and quit, not OS backgrounding. The only documented lever that actually aborts a transfer is the group's `Timeout`/`BundleTimeout` (the sole `webRequest.Abort()` path in the bundle provider). Verify with a device network trace across a background/foreground cycle before promising any behaviour.
 

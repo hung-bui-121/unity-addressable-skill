@@ -357,15 +357,19 @@ patch-size review ignoring disk growth is incomplete.
 public static async UniTask<Dictionary<string, long>> MeasurePatchAsync(
     IReadOnlyList<string> cohortLabels, CancellationToken ct)
 {
-    await Addressables.InitializeAsync(autoReleaseHandle: true).ToUniTask(cancellationToken: ct);
+    // Await shapes: async-patterns.md §3.2. Auto-released handles are awaited uncancelled; handles this
+    // method owns use owned-preempt, so the token stops the wait and the finally still releases.
+    await Addressables.InitializeAsync(autoReleaseHandle: true).ToUniTask();
+    ct.ThrowIfCancellationRequested();
 
     var check = Addressables.CheckForCatalogUpdates(autoReleaseHandle: false);
     try
     {
-        List<string> modified = await check.ToUniTask(cancellationToken: ct);   // catalog ids with an update
+        List<string> modified = await check.ToUniTask().AttachExternalCancellation(ct);  // catalog ids with an update
         if (modified != null && modified.Count > 0)                             // null-guarded: see remote-content.md §3.4
             await Addressables.UpdateCatalogs(autoCleanBundleCache: true, catalogs: modified,
-                                              autoReleaseHandle: true).ToUniTask(cancellationToken: ct);
+                                              autoReleaseHandle: true).ToUniTask();   // NOT cancellable: once
+                                                // started the swap completes whether or not anyone awaits it
     }
     finally { if (check.IsValid()) Addressables.Release(check); }               // we asked for no autoRelease
 
@@ -373,7 +377,7 @@ public static async UniTask<Dictionary<string, long>> MeasurePatchAsync(
     foreach (string label in cohortLabels)
     {
         var size = Addressables.GetDownloadSizeAsync(label);                    // no autoRelease overload exists
-        try { bytes[label] = await size.ToUniTask(cancellationToken: ct); }     // 0 ⇒ already on disk
+        try { bytes[label] = await size.ToUniTask().AttachExternalCancellation(ct); }   // 0 ⇒ already on disk
         finally { if (size.IsValid()) Addressables.Release(size); }
     }
     return bytes;   // Σ = bytes this device must fetch for these cohorts under the new catalog

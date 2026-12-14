@@ -30,7 +30,7 @@ get applied to the wrong branch later.
 | 4 | **Domain checklists** (§3) | only the sections the routing touched | — |
 | 5 | **Severity sort** (§5) | correctness bugs first, then design risk, then measurable-only | — |
 | 6 | **Escalate** (§6) | artifact requests with the conclusion each answer would license | the artifact already exists |
-| 7 | **Write up** (§1) | the template, empty headings dropped | small factual API question — answer directly (SKILL.md "Fast path") |
+| 7 | **Write up** (§1) | the template, empty headings dropped | small factual API question — answer directly (SKILL.md "Triage first", class A) |
 
 Calibration rule from SKILL.md: demanding a Build Layout Report before answering *"what does
 `releaseDependenciesOnFailure` do?"* is a failure of calibration, not rigour. The reverse is equally wrong:
@@ -62,7 +62,7 @@ Risks / trade-offs
 | **Addressables ownership** | Per resource: who loads / who owns the handle / who retains / who releases / on which code path. Name the model in use and the one the code pretends to use | restating the interrogation questions without answering them |
 | **Packing implications** | Group-topology consequences of the code change, and vice versa; label/cohort consequences. Say "no packing implication" when there is none | any strong packing verdict without a Build Layout Report — that is an §6 escalation, not a finding |
 | **Performance implications** | Mechanism-level statements with version scope, each explicitly labelled *mechanism* / *hypothesis* / *measurement* ([profiling.md](profiling.md) §1) | unmeasured hypotheses phrased as optimizations; ms figures read off `GC.Alloc`; Editor numbers |
-| **Code / pseudocode** | The corrected shape: `UniTask<T>`, `CancellationToken` last and threaded, the handle named and registered before the first `await`, `try/finally` or `using` around ownership (asset release is synchronous; `await using` only where teardown genuinely awaits — [asset-ownership.md](asset-ownership.md) §10), one release site. Under ~40 lines; point at [../templates/](../templates/) for the full thing | a whole framework; APIs you have not version-checked; snippets where the reader cannot see who releases |
+| **Code / pseudocode** | The corrected shape: `UniTask<T>`, `CancellationToken` last and threaded, the handle named and registered before the first `await`, `try/finally` or `using` around ownership (asset release is synchronous; `await using` only where teardown genuinely awaits, e.g. a scope's `DisposeAsync` — [asset-ownership.md](asset-ownership.md) §2), one release site. Under ~40 lines; point at [../templates/](../templates/) for the full thing | a whole framework; APIs you have not version-checked; snippets where the reader cannot see who releases |
 | **How to verify** | The exact capture: which module, which column/field, which play mode, which device, what result would **refute** you. Build Layout field names from [bundle-packing.md](bundle-packing.md) §6; Profiler columns from [profiling.md](profiling.md) §2.2 | "profile it"; "check the Memory Profiler" |
 | **Risks / trade-offs** | What the recommendation costs (memory, patch size, bundle count, teardown latency, build time), what you assumed, and what would change the answer | a disclaimer paragraph; repeating the diagnosis |
 
@@ -117,7 +117,8 @@ only the sections your routing touched.
 - [ ] `ct.ThrowIfCancellationRequested()` **before** creating any handle — an already-cancelled token makes `ToUniTask` return `UniTask.FromCanceled` before release logic runs `[UniTask 2.5.2 → 2.5.11, issue #684]`.
 - [ ] No `UniTask`/`UniTask<T>` stored in a field, property, dictionary or list (single-consume). Shared waits use `UniTaskCompletionSource<T>`, `AsyncLazy` (+ fault eviction) or `Preserve()` — never `AutoResetUniTaskCompletionSource`.
 - [ ] No `catch (Exception)` around a load without the filter `when (!(ex is OperationCanceledException))`.
-- [ ] No `AttachExternalCancellation` / `.Timeout()` wrapped around an operation whose result is an ownership token.
+- [ ] Every handle await has a named shape ([async-patterns.md](async-patterns.md) §3.2): **land-then-check** or **owned-preempt**. A **polled-token** await (`ToUniTask(cancellationToken: ct)` / `WithCancellation(ct)`) is a finding on UniTask ≤ 2.5.11 — P1 where a cancel can be followed by another load of the same type while the first is in flight, P2 otherwise.
+- [ ] No `AttachExternalCancellation` / `.Timeout()` wrapped around a load *method* whose result is the only route to the handle. (`AttachExternalCancellation` on a handle that already has an owner is the **owned-preempt** shape, and is fine.)
 - [ ] Timeouts use `DelayType.Realtime` (scaled `DeltaTime` never fires at `Time.timeScale == 0`); one `TimeoutController` per concurrent operation; a cancelled CTS is replaced, not reused.
 - [ ] Every `cancelImmediately: true` site is justified: the continuation — including `Addressables.Release` — runs on the canceller's stack and thread `[UniTask 2.5.0+]`.
 - [ ] Teardown order is **cancel → drain → release → dispose**, and the drain's token is *not* the one just cancelled.
@@ -251,8 +252,8 @@ declarations it touches. Nine questions; a fail on 1–5 is a correctness bug, n
 |---|---|---|---|---|
 | 1 | **Is the handle named?** | `var h = Addressables.LoadAssetAsync<T>(key);` | `var asset = await Addressables.LoadAssetAsync<T>(key);` — the receipt is gone, so `Release(object)` is the only exit and any pooling/instancing layer breaks it | [addressables-runtime.md](addressables-runtime.md) §1 |
 | 2 | **Is the owner assigned on the next line, before the first `await`, with nothing throwable between?** | `scope.Track(h);` / `_registry.Track(key, h);` immediately after creation | registration after the await, or inside a continuation — ownership then depends on a continuation running, which cancellation, play-mode exit and process death all prevent | [asset-ownership.md](asset-ownership.md) I1 |
-| 3 | **Which token reaches the await, and is it pre-checked?** | a scope/destroy token threaded in as the last parameter, with `ct.ThrowIfCancellationRequested()` before the handle is created | `CancellationToken.None`, `default`, no token at all (`await h;` has no token and no release behaviour), or no pre-check — an already-cancelled token bypasses release logic `[UniTask 2.5.2 → 2.5.11]` | [async-patterns.md](async-patterns.md) §3 |
-| 4 | **Count the cancel-path release owners — is it exactly one?** | one of: `autoReleaseWhenCanceled: true`, an owner `finally`/registry, `ToAwaitable(ct)` `[Addressables 4.0.0+]` | zero (leak per cancelled load) or two (double release, which throws a bare `System.Exception` — often from inside `finally`, replacing the `OperationCanceledException`) | [unitask.md](unitask.md) §7.2 |
+| 3 | **Which token bounds this load, is it pre-checked, and which await shape observes it?** | a scope/destroy token threaded in as the last parameter; `ct.ThrowIfCancellationRequested()` before the handle is created; then **land-then-check** (await uncancelled, re-check the token on resume) or **owned-preempt** (`.AttachExternalCancellation(ct)` on an already-owned handle) | `CancellationToken.None`, `default`, or a token that is never observed after the await; no pre-check; a **polled-token** await on UniTask ≤ 2.5.11 (cross-talk hazard — grade it per §3.2) | [async-patterns.md](async-patterns.md) §3.2 |
+| 4 | **Count the cancel-path release owners — is it exactly one?** | one of: an owner registry / `finally`, `autoReleaseWhenCanceled: true` (polled-token only), `ToAwaitable(ct)` `[Addressables 4.0.0+]` | zero (leak per cancelled load) or two (double release, which throws a bare `System.Exception` — often from inside `finally`, replacing the `OperationCanceledException`) | [unitask.md](unitask.md) §7.2 |
 | 5 | **Does the failure path release, and is the catch filtered?** | `catch (Exception ex) when (!(ex is OperationCanceledException))` plus release in `finally` or the catch | `catch (Exception)` swallowing cancellation, or a `finally` that releases only on success — failed operations still hold a reference | [addressables-runtime.md](addressables-runtime.md) §2 |
 | 6 | **Is any handle member read on a path that can run after a release?** | `if (!h.IsValid()) return;` at the top of every post-await / `OnDestroy` / pooled-callback path | reading `Result`/`Status`/`OperationException` post-release; a `while (!h.IsDone)` loop (a released handle reports `IsDone == true`); `catch (InvalidOperationException)` as the guard (it is a bare `System.Exception`) | [addressables-runtime.md](addressables-runtime.md) §1 |
 | 7 | **If it creates instances: who owns the instance, who owns the prefab handle, and is the handle's lifetime a superset of every instance's?** | one retained prefab handle plus `Object.Instantiate`, destroyed by the pool/owner; or `InstantiateAsync(trackHandle: true)` released with `ReleaseInstance(go)` whose `bool` is checked | `Object.Destroy` on an `InstantiateAsync` result; prefab handle released while instances live (pink/mesh-less objects, no exception, no log); bare `ReleaseInstance(go);` | [addressables-runtime.md](addressables-runtime.md) §4 |
@@ -270,17 +271,20 @@ async UniTask<T> LoadOwnedAsync<T>(string key, IAssetScope scope, CancellationTo
     ct.ThrowIfCancellationRequested();                  // Q3: never create a handle for a dead request
     var handle = Addressables.LoadAssetAsync<T>(key);   // Q1: named
     scope.Track(handle);                                // Q2: owner assigned, no await/throw in between
+    T asset;
     try
     {
-        // Q4: exactly one cancel-path owner — the scope. autoReleaseWhenCanceled stays false ON PURPOSE.
-        return await handle.ToUniTask(cancellationToken: ct);
-    }
-    catch (Exception ex) when (!(ex is OperationCanceledException))
+        asset = await handle.ToUniTask();               // Q3: land-then-check — the handle await is never
+    }                                                   //     cancelled, so there is no pooled-source cross-talk
+    catch
     {
         scope.Release(handle);                          // Q5: failed operations release too
         throw;                                          // typed exception preserved for the caller's policy
     }
-    // No finally: on cancel the scope still holds the only receipt and releases at teardown (Q2 is why).
+    ct.ThrowIfCancellationRequested();                  // Q3: cancellation observed here, on the PlayerLoop
+    return asset;
+    // Q4: exactly one cancel-path owner — the scope. It still holds the only receipt and releases at
+    // teardown (Q2 is why), so the throw above needs no release.
 }
 ```
 
