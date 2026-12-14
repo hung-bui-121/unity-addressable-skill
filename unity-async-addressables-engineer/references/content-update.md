@@ -123,6 +123,8 @@ Verbatim strings from `IsCacheDataValid` (`ContentUpdateScript.cs` `[MIRROR]`) �
 
 ## 3. Update restrictions: mechanism, the doc conflict, and the review surface
 
+> `[Addressables 4.2.0+]` changed what the restriction check moves for **Addressable folders**: before, modifying one asset inside a folder entry in a Prevent Updates group moved the *whole folder* into the content update group; from 4.2.0 "Only the modified assets, and the folder assets that reference them, now move", and moved assets keep the folder's address, labels and folder key (4.2.0 changelog). Patch-size expectations for folder-based groups therefore differ across that line — measure on the version that will ship.
+
 ### One setting, three vocabularies
 
 | Surface | Name | Version scope |
@@ -604,4 +606,4 @@ rollback is already impossible.
 - **"Catalog-only update" as a supported flow** (§6) and **diffing two build reports** (§6). > Unverified: the first is not an official name; the second has no built-in feature as of the 2.6 Report-window docs — re-check for the project's version.
 - **Cumulative patch-over-patch churn** from reusing one state file (§1). Follows from "an update build does not change the state file" but is not discussed in docs. > Unverified: measure across two consecutive patches.
 - **Cross-machine build determinism** (§7) and **catalog-format flips post-release** (§4). > Unverified: test both yourself — determinism in CI, format on a clean device with the released binary.
-- **Addressables 4.x specifics.** The 4.0 pages restate the 2.x workflow and the `Prevent Updates` label; the only verified 4.x behaviour change is the 4.0.0 restrictions-check fix for disabled schemas. > Unverified: treat 4.x as "same documented workflow" until checked against the 4.0 doc set for the project's exact version.
+- **Addressables 4.x specifics.** The 4.0 pages restate the 2.x workflow and the `Prevent Updates` label; the behaviour changes verified from the changelog are the 4.0.0 restrictions-check fix for disabled schemas, the 4.1.0 fix for silently skipped catalog updates with binary catalogs ([remote-content.md](remote-content.md) §3.4), and the 4.2.0 change to what a content update moves out of an Addressable folder (§3). 5.0.0 adds nothing here. > Unverified: the 4.1 / 4.2 / 5.0 *manual* pages were not read — treat the workflow as "same as documented for 4.0" until checked against the doc set for the project's exact version.

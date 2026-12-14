@@ -313,7 +313,7 @@ claim needs a number you do not have, it is measurable-only and belongs in §6 i
 Rules for writing severities down:
 
 - **Version-scope every P1 whose mechanism is version-dependent.** "Double release throws
-  `Exception("Attempting to use an invalid operation handle")` `[Addressables 1.21–4.x]`" is actionable; the same
+  `Exception("Attempting to use an invalid operation handle")` `[Addressables 1.21–5.0]`" is actionable; the same
   sentence unscoped gets misapplied to a 1.x branch where a fix does not exist.
 - **A P1 that only fires on the error path is still a P1** — and it is invisible in happy-path tests. Say which
   path.

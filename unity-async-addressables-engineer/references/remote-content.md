@@ -207,6 +207,8 @@ a network condition.
 
 ### 3.4 `CheckForCatalogUpdates` / `UpdateCatalogs` — boot/patch phase only
 
+> `[Addressables 4.0.x]` with binary catalogs: remote catalog updates "could … be silently skipped" because `DisableCatalogUpdateOnStart` was not cleared on every catalog provider — fixed in **4.1.0**. A 4.0.x project whose live update "does nothing" should upgrade before anyone debugs its patch flow.
+
 `UpdateCatalogs` **blocks the entire system**: "When you call the UpdateCatalog function, all other Addressable
 requests are blocked until the operation is finished."
 ([2.5](https://docs.unity3d.com/Packages/com.unity.addressables@2.5/api/UnityEngine.AddressableAssets.Addressables.UpdateCatalogs.html))
@@ -318,6 +320,8 @@ name for the cache"), and only the cache-aware overloads (taking `Hash128`/`uint
 [Unity 2019+ … 6.x].
 
 ### 4.3 Group-level cache controls
+
+`[Addressables 4.1.0+]` adds a fourth control not in the table: **Cache Probe Mode** — how Addressables decides a bundle version is already cached. The new default *Cached Versions* uses `Caching.GetCachedVersions`; *Version Marker File* restores the previous `Caching.IsVersionCached` check (4.1.0 changelog). If "is it cached?" answers changed across a 4.0 → 4.1 upgrade, this setting is the first suspect. The same release fixed three `GetDownloadSizeAsync` under-reports — [sources.md](sources.md) §6.
 
 | Setting | Documented behavior | Stance |
 |---|---|---|

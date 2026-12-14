@@ -52,8 +52,9 @@ releases and issues — and then adversarially fact-checked against those source
 
 Three properties are deliberate:
 
-- **Version-scoped.** Addressables ships several generations in the wild (1.x, 2.x, 3.x, 4.x) that differ on
-  cancellation, awaiting and catalogs. Claims carry a version scope; the skill probes the project's actual
+- **Version-scoped.** Addressables has five major lines in the wild (1.x through 5.x) that differ on
+  cancellation, awaiting and catalogs. Facts were last checked against package source in 2026-12
+  (Addressables up to 5.0.0, UniTask up to 2.5.11). Claims carry a version scope; the skill probes the project's actual
   versions before making version-sensitive statements, and never says "latest".
 - **Honest about uncertainty.** Anything that could not be verified from an official source is marked
   `> Unverified:` together with the exact way to check it. Package *mirrors* are labelled as mirrors and are

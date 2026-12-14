@@ -23,9 +23,8 @@ Three invariants used throughout, each grounded in the notes cited in the sectio
 - **A1.** Addressables has no cancel API in any shipped version. Verified at member level against the
   published API pages for `AsyncOperationHandle<T>` at **@1.21, @2.11, @3.1 and @4.0** — no `Cancel`, no
   `Abort`, in any of them (the single "Cancel" string on the @4.0 page is inside the `ToAwaitable(CancellationToken)`
-  description). Cancelling an await stops the *waiter*, never the work. `[Addressables 1.x–4.x]` *Unverified:*
-  the exact patch versions a project ships — Unity publishes docs per minor, so pin patch level from
-  `Packages/packages-lock.json` and re-read
+  description) — and in package source at 1.21.21, 2.11.2 and **5.0.0**. Cancelling an await stops the
+  *waiter*, never the work. `[Addressables 1.x–5.0]` For a version newer than that, re-read
   `Library/PackageCache/com.unity.addressables@*/Runtime/ResourceManager/AsyncOperations/AsyncOperationHandle.cs`.
 - **A2.** The handle exists the moment `Addressables.LoadAssetAsync` returns — before any `await`.
   Between handle creation and handle registration with an owner there must be **no `await` and no path
@@ -48,7 +47,7 @@ produces. Downloading is not loading; loading is not instantiating; instantiatin
 |---|---|---|---|---|---|---|
 | 1 | Initialize | `Addressables.InitializeAsync()` | catalog/host unreachable → hard-fail the boot | no useful cancel; retry instead | none (report "preparing") | none (no asset handle to own) |
 | 2 | Catalog check / update | `CheckForCatalogUpdates` → `UpdateCatalogs` | network; a stale `LoadContentCatalogAsync` handle makes the update serve a cached op | cancelling the **check** = keep the old catalog; an `UpdateCatalogs` that has started cannot be skipped — abandoning its await does not abort the swap, so await it to completion ([remote-content.md](remote-content.md) §3.4) | none | catalog handles — release or `autoReleaseHandle: true` (see [remote-content.md](remote-content.md)) |
-| 3 | Size / consent gate | `GetDownloadSizeAsync(key)` → `AsyncOperationHandle<long>` (Result = bytes still needed) | 0 bytes is a legitimate answer; on **WebGL it always returns the full bundle size regardless of caching** `[Addressables 2.5 doc]` | cancel = do not enter content | bytes (one number, not a bar) | the size handle — release it |
+| 3 | Size / consent gate | `GetDownloadSizeAsync(key)` → `AsyncOperationHandle<long>` (Result = bytes still needed) | 0 bytes is a legitimate answer; "On the WebGL platform, this API always returns the size of the AssetBundle, even if the AssetBundle has been cached" `[Addressables 2.5 doc]` | cancel = do not enter content | bytes (one number, not a bar) | the size handle — release it |
 | 4 | Download | `DownloadDependenciesAsync(key, autoReleaseHandle: false)` + `handle.GetDownloadStatus()` | retryable network class; bytes already fetched stay in cache at bundle granularity | await stops; **transfer does not** (A1) — the only abort lever is the group's `Request Timeout` | `DownloadedBytes / TotalBytes` | the download handle — release after reading `Result` |
 | 5 | Load | `LoadAssetAsync<T>` / `LoadAssetsAsync` | `InvalidKeyException` = build/programmer error, not retryable; `LoadAssetsAsync` can partially fail | await stops; op completes and refcounts anyway | count (n of m keys) | the asset handles — scope/lease/registry |
 | 6 | Instantiate | `Object.Instantiate(prefab)` from a retained handle, or `InstantiateAsync` | main-thread spike, not a "failure" | nothing to cancel per instance; cancel the batch | count of instances | instances (pool or scene) |
@@ -187,7 +186,7 @@ parallelism, and cite the counter that shows it.
 
 | Limiter | Applies to | Where it lives / value | Evidence to read |
 |---|---|---|---|
-| `MaxConcurrentWebRequests` | remote (http) bundle downloads only | `AddressableAssetSettings`, clamped 1–1024; internal `WebRequestQueue.s_MaxRequest` default **3**; **the default changed 500 → 3 in Addressables 1.20.0**; Unity's own guidance is "between 2 and 4" | requests beyond the limit are *queued*: Addressables Profiler module shows bundles sitting in `Queued` |
+| `MaxConcurrentWebRequests` | remote (http) bundle downloads only | `AddressableAssetSettings`, clamped 1–1024; internal `WebRequestQueue.s_MaxRequest` default **3**; **the settings default changed 500 → 3 in Addressables 1.20.0** (the serialized field in `AddressableAssetSettings`; the runtime-data class's own initializer still reads 500 at 1.21.21 and 5.0.0, which is what applies if runtime data was built without the setting); Unity's own guidance is "between 2 and 4" | requests beyond the limit are *queued*: Addressables Profiler module shows bundles sitting in `Queued` |
 | Local bundle IO | local groups (`AssetBundle.LoadFromFileAsync` path) | **not** covered by `MaxConcurrentWebRequests` — that setting gives zero protection against a `WhenAll` of 200 local loads (unless the group enables *Use UnityWebRequest for Local Asset Bundles*) | File Access module: read bandwidth (MBps), per-file access time, **Reads in Flight** = achieved concurrency |
 | Bandwidth vs latency | remote | a latency-bound link has idle gaps; a bandwidth-bound link is already saturated | Reads in Flight flat while wall clock grows ⇒ no gain from more breadth |
 | Decompression CPU | all bundle loads | Unity worker threads — **not** UniTask. UniTask gives concurrency, never parallelism: only `UniTask.Run`/`SwitchToThreadPool` use the thread pool, and those do not work on WebGL | CPU **Timeline** view (Hierarchy hides worker threads) |

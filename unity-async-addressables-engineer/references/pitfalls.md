@@ -5,14 +5,14 @@
 > fix. No theory; every entry links to the sibling file that owns the mechanism. Version-sensitive entries carry a scope — probe the
 > project's pins first ([sources.md](sources.md) §3). Review checklists and the write-up shape: [review-checklist.md](review-checklist.md).
 
-**Contents** · [Symptom index](#symptom-index) · [Async and exceptions A1–A8](#async-and-exceptions) · [Cancellation C1–C8](#cancellation) ·
+**Contents** · [Symptom index](#symptom-index) · [Async and exceptions A1–A9](#async-and-exceptions) · [Cancellation C1–C8](#cancellation) ·
 [Ownership and release O1–O11](#ownership-and-release) · [Instantiate and pooling I1–I5](#instantiate-and-pooling) ·
 [Concurrency X1–X3](#concurrency) · [Packing P1–P6](#packing) · [Remote and patch R1–R8](#remote-and-patch) ·
 [Testing and verification V1–V3](#testing-and-verification)
 
 Three facts every entry leans on, stated once:
 
-- **Addressables has no cancel API** in any shipped line (member list verified at 1.21.21, 1.29.0, 2.11.1, 3.1.0, 4.0.1). Cancelling an await stops the waiter; the load, its dependency graph and its HTTP transfer run to completion. [Addressables 1.x–4.x]
+- **Addressables has no cancel API** in any shipped line (member list verified at 1.21.21, 1.29.0, 2.11.x, 3.1.0, 4.0.1, 5.0.0). Cancelling an await stops the waiter; the load, its dependency graph and its HTTP transfer run to completion. [Addressables 1.x–5.0]
 - **The handle exists before the first `await`.** Between `Addressables.LoadAssetAsync(...)` returning and the handle being registered with an owner there must be no `await` and no throwing path.
 - **Release is not free memory.** Memory returns when the containing AssetBundle's refcount hits zero; the bundle then unloads with `unloadAllLoadedObjects: true`, so released objects are *destroyed*, later, far from the defect.
 
@@ -26,7 +26,7 @@ Three facts every entry leans on, stated once:
 | OOM only on the low-spec device | O4, P1, P3, X2 |
 | Pink / mesh-less objects after a transition | O2, O3, I4, I5 |
 | `MissingReferenceException` after an await | A1, C3, P1 |
-| `"Attempting to use an invalid operation handle"` | O2, C3, O11, R4 |
+| `"Attempting to use an invalid operation handle"` | O2, C3, O11, R4; right after an upgrade to Addressables 4.x/5.x: A9 |
 | Intermittently the *previous* screen's asset appears | C4, A3 |
 | Feature silently does nothing; no error visible to QA | A2, A5, A6, O8 |
 | Hitch on **every** screen open, not just the first | I5, P1 |
@@ -101,7 +101,7 @@ async UniTask<T> RunAsync()                  // the stored value must be multi-a
 **Smell** `var a = Addressables.LoadAssetAsync<T>(key).WaitForCompletion();` outside editor tooling or tests.
 **Why it is wrong** Documented: do not call it on an operation that will fetch a remote bundle; **all active load operations complete** when it is called on any one of them; unsupported on WebGL (the wait loop starves the web request); named deadlocks (successive scene loads; during `Awake` while a scene is mid-load — use `Start`); scene activation cannot complete synchronously; returns `default(TObject)` on failure *and* for `autoReleaseHandle: true` operations even on success. [Addressables 2.5/2.7 docs; API exists 1.17.4-preview+; on Unity ≤2020.1 it also waits for all other pending async operations]
 **Symptom in a build** Multi-second freeze or hard hang on device; a WebGL hang; a silent `null` that looks exactly like a missing key.
-**Detect** `rg -n "WaitForCompletion" --glob "*.cs"`; for each hit resolve whether the key can land in a remote group (group paths + profile variables) and whether the site can run in `Awake` or on WebGL. Profiler: one long main-thread block containing loading markers. **Do not send anyone to `AsyncOperationHandle.IsWaitingForCompletion`** — it does not exist on Unity 2021.1+ builds or on 4.x ([addressables-runtime.md](addressables-runtime.md) §1).
+**Detect** `rg -n "WaitForCompletion" --glob "*.cs"`; for each hit resolve whether the key can land in a remote group (group paths + profile variables) and whether the site can run in `Awake` or on WebGL. Profiler: one long main-thread block containing loading markers. **Do not send anyone to `AsyncOperationHandle.IsWaitingForCompletion`** — it does not exist on Unity 2021.1+ builds or on 4.0+ ([addressables-runtime.md](addressables-runtime.md) §1).
 **Fix** Async all the way. If a sync boundary is unavoidable, preload so the operation is already `Active`, and document the local-only constraint at the call site. Never on scene operations, never on WebGL.
 **See** [addressables-runtime.md](addressables-runtime.md) §1 · [profiling.md](profiling.md) §4
 
@@ -110,8 +110,16 @@ async UniTask<T> RunAsync()                  // the stored value must be multi-a
 **Why it is wrong** Documented: "The `AsyncOperationHandle.Task` property is not available on the Unity WebGL platform, which doesn't support multitasking." Its `TaskCompletionSource` uses `RunContinuationsAsynchronously`, so the continuation is not guaranteed to be on the main thread; failure surfaces as `AggregateException` or a `default`/partial `Result` rather than a throw; no cancellation, no PlayerLoop timing control. [Addressables 1.20 operations doc + package source mirror]
 **Symptom in a build** WebGL build breaks; main-thread assertions; allocation that does not disappear when the team "switches to UniTask".
 **Detect** `rg -n "\.Task\b" --glob "*.cs"` near handles; `rg -n "Task<" --glob "*.cs"` in the asset-service API.
-**Fix** One async currency: `handle.GetAwaiter()`/`ToUniTask(...)` on 1.x–3.x, or `await handle`/`ToAwaitable(ct)` [Addressables 4.0.0+]. Convert to `Task` only at a genuine third-party edge.
+**Fix** One async currency, named at the call site: `handle.ToUniTask(...)` in a UniTask codebase on any Addressables version, or `ToAwaitable(ct)` [Addressables 4.0.0+] where the first-party path is wanted. Do not rely on a bare `await handle` to pick it — which awaiter that binds to changes at 4.0 (A9). Convert to `Task` only at a genuine third-party edge.
 **See** [unitask.md](unitask.md) §1 and §7
+
+### A9 — Do not leave a bare `await handle` in a UniTask codebase on Addressables 4.0+
+**Smell** `await handle;` / `await Addressables.LoadAssetAsync<T>(key);` in a project that upgraded to Addressables 4.x or 5.x and still uses UniTask — especially next to a `catch`/`finally` that releases, or with a registry that also holds the handle.
+**Why it is wrong** From 4.0.0 `AsyncOperationHandle` and `AsyncOperationHandle<T>` have an *instance* `GetAwaiter()` ("Declared as an instance member (rather than only an extension method) so that `await` works without requiring a `using`…"), and an instance method always beats UniTask's extension `GetAwaiter`. The same source line now awaits Unity's `Awaitable` through `ToAwaitable()`, with no compile error and no warning. What changes: (a) failure throws `AsyncOperationHandleException<T>` and **releases the caller's reference**, handing a fresh one to `e.Handle` — so an existing `catch { Release(handle); }` now releases a reference it no longer owns, and with a registry holding the same handle the driver has released the *registry's* reference; (b) the awaitable "can only be awaited once"; (c) no `PlayerLoopTiming`, no `IProgress`. [Addressables 4.0.0 → 5.0.0; binding compile-checked on 5.0.0 with UniTask 2.5.11, release-on-failure read from `AwaitableOperationDriver.cs` at 5.0.0]
+**Symptom in a build** After the package upgrade only: `"Attempting to use an invalid operation handle"` or a refcount-already-zero error from a failure path that used to be clean; a `catch (InvalidKeyException)` that stops matching because the thrown type is now `AsyncOperationHandleException<T>`; a cached asset that vanishes after one consumer's load failed.
+**Detect** `rg -n "await\s+\w*[Hh]andle\w*\s*;|await Addressables\.\w+\(" --glob "*.cs"` on a project whose resolved Addressables is ≥ 4.0. Hover the `await` in the IDE: the awaiter type is `Awaitable<T>.Awaiter`, not `UniTask<T>.Awaiter`.
+**Fix** Say which awaiter you mean at every handle await. UniTask semantics: `await handle.ToUniTask();` (extension method, unaffected by the instance `GetAwaiter`). First-party semantics: `await handle.ToAwaitable(ct)` and let it be the *sole* owner — do not also register or release that handle.
+**See** [unitask.md](unitask.md) §7.3 · [addressables-runtime.md](addressables-runtime.md) §0
 
 ---
 
