@@ -1,5 +1,6 @@
 // AssetScope.cs — scope-based ownership: one CancellationTokenSource + one set of things to release.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 //
 // WHAT A SCOPE OWNS
 //   1. one CancellationTokenSource, linked to its parent's token — the lifetime of every load started
@@ -29,7 +30,10 @@ using UnityEngine.ResourceManagement.AsyncOperations;
 
 namespace Game.Assets
 {
-    public interface IAssetScope
+    /// <summary>Extends UniTask's <c>IUniTaskAsyncDisposable</c> (<c>UniTask DisposeAsync()</c>), so a
+    /// scope can be handed to anything that tears down async-disposables, and <c>await using</c> works on
+    /// the interface as well as on <see cref="AssetScope"/>.</summary>
+    public interface IAssetScope : IUniTaskAsyncDisposable
     {
         string Name { get; }
 
@@ -49,9 +53,12 @@ namespace Game.Assets
         /// it can be used inline. Disposal is LIFO at teardown.</summary>
         T Own<T>(T disposable) where T : IDisposable;
 
+        /// <summary>Creates a scope bounded by this one. It is torn down with this scope (children first)
+        /// or earlier, by disposing it directly — it then leaves this scope's child list by itself.</summary>
         IAssetScope CreateChild(string name);
 
-        UniTask DisposeAsync();
+        // UniTask DisposeAsync() is inherited from IUniTaskAsyncDisposable; redeclaring it here would only
+        // hide the inherited member (CS0108). Teardown order: AssetScope.DisposeAsync.
     }
 
     public sealed class AssetScope : IAssetScope
@@ -62,7 +69,11 @@ namespace Game.Assets
         readonly CancellationTokenSource _cts;
         readonly CancellationToken _drainToken;
         readonly float _drainBudgetSeconds;
+        readonly AssetScope _parent;   // null for a root; set only by CreateChild. Read once, at the end of
+                                       // DisposeAsync, to leave the parent's child list
         bool _disposed;
+        UniTaskCompletionSource _teardown;   // non-null from the first DisposeAsync on: the ONE teardown,
+                                             // awaited by every caller of DisposeAsync
 
         /// <param name="parent">Lifetime this scope is bounded by. A linked source registers a callback
         /// that lives on the PARENT until the child is disposed, and linking to an already-disposed
@@ -79,6 +90,14 @@ namespace Game.Assets
             _cts = CancellationTokenSource.CreateLinkedTokenSource(parent);
             _drainToken = drainToken;
             _drainBudgetSeconds = drainBudgetSeconds;
+        }
+
+        // Child construction, CreateChild only: same drain settings, lifetime linked to the parent's token,
+        // and a back-reference so a child disposed directly can unlist itself.
+        AssetScope(AssetScope parent, string name)
+            : this($"{parent.Name}/{name}", parent.Token, parent._drainToken, parent._drainBudgetSeconds)
+        {
+            _parent = parent;
         }
 
         public string Name { get; }
@@ -128,8 +147,8 @@ namespace Game.Assets
         public IAssetScope CreateChild(string name)
         {
             if (_disposed) throw new ObjectDisposedException($"{nameof(AssetScope)}({Name})");
-            var child = new AssetScope($"{Name}/{name}", Token, _drainToken, _drainBudgetSeconds);
-            _children.Add(child);
+            var child = new AssetScope(this, name);
+            _children.Add(child);   // removed again by the child's own DisposeAsync, or cleared by ours
             return child;
         }
 
@@ -153,6 +172,20 @@ namespace Game.Assets
         /// <para>5. TRACKED HANDLES, exactly once each.</para>
         /// <para>6. THE CTS LAST, because a linked child source holds a registration on this token until
         /// it is disposed.</para>
+        /// <para>7. LEAVE THE PARENT'S LIST, when this scope was disposed directly rather than by its
+        /// parent: a long-lived parent that creates one child per screen-open must not accumulate disposed
+        /// children.</para>
+        /// <para>ONE TEARDOWN, HOWEVER MANY CALLERS. The first call starts it; every call — a repeat, or
+        /// a parent arriving while this scope's own owner is still mid-teardown — gets the same task and
+        /// therefore AWAITS the same teardown. A second <c>DisposeAsync</c> never returns early: if it
+        /// did, a parent would go on to release its tracked handles while this child was still
+        /// destroying instances built from them, which is exactly what "children first" forbids.</para>
+        /// <para>The steps are resilient where foreign code runs: a child whose teardown throws, a
+        /// cancellation callback that throws, an owned <c>Dispose</c> that throws and a handle release
+        /// that throws are each logged and teardown CONTINUES — it runs once, so a step abandoned here
+        /// would never be retried: a second <c>DisposeAsync</c> only awaits the first.</para>
+        /// <para><c>await using var scope = new AssetScope(...)</c> binds to this method: C#
+        /// <c>await using</c> is pattern-based, and this was compile-checked against UniTask 2.5.11.</para>
         /// <para>Known limits worth stating in a review rather than hiding: on editor play-mode exit
         /// UniTask drains its PlayerLoop runners once and then clears them, so a pending await is neither
         /// resumed nor cancelled and its <c>finally</c> never runs — the drain below can time out and an
@@ -161,16 +194,51 @@ namespace Game.Assets
         /// unloads in one frame; if the transition frame spikes, budget the releases across frames and
         /// measure the transition frame, not steady state.</para>
         /// </remarks>
-        public async UniTask DisposeAsync()
+        public UniTask DisposeAsync()
         {
-            if (_disposed) return;
-            _disposed = true;
+            // A UniTaskCompletionSource, not `DisposeCoreAsync().Preserve()`: Preserve memoizes the RESULT,
+            // but while the task is still pending it forwards every OnCompleted to the async method's own
+            // source, which takes ONE continuation — a second pending awaiter (the parent, while the owner
+            // is still awaiting) gets an InvalidOperationException,
+            // "Already continuation registered, can not await twice or get Status after await."
+            // [UniTask 2.5.11]. UniTaskCompletionSource keeps a continuation list, so any number of
+            // callers can wait on a teardown that is still running.
+            if (_teardown != null) return _teardown.Task;
+            _disposed = true;   // from here on Track/Own/CreateChild refuse, and children stop unlisting
+            _teardown = new UniTaskCompletionSource();
+            RunTeardownAsync(_teardown).Forget();   // started now, whether or not anyone awaits the task
+            return _teardown.Task;
+        }
 
+        async UniTaskVoid RunTeardownAsync(UniTaskCompletionSource teardown)
+        {
+            try
+            {
+                await DisposeCoreAsync();
+                teardown.TrySetResult();
+            }
+            catch (Exception ex) { teardown.TrySetException(ex); }   // to every awaiter; none left hanging
+        }
+
+        async UniTask DisposeCoreAsync()
+        {
+            // Backwards over a list nobody else mutates from here on: a child removes itself from this
+            // list only while `_disposed` is false (step 7), and DisposeAsync set it before this ran. A
+            // child that is already mid-teardown hands back its running teardown, so this await really
+            // does wait for it.
             for (var i = _children.Count - 1; i >= 0; i--)          // 1
-                await _children[i].DisposeAsync();
+            {
+                try { await _children[i].DisposeAsync(); }
+                catch (Exception ex) { Debug.LogException(ex); }    // one child's failure must not skip the
+            }                                                       // other children or our own releases
             _children.Clear();
 
-            _cts.Cancel();                                          // 2
+            // Cancel() runs every registered callback synchronously, on this stack, and rethrows whatever
+            // they threw as one AggregateException AFTER the token is cancelled — a lease.AddTo(token) whose
+            // Dispose throws, a cancelImmediately: true continuation. Letting it escape would skip every
+            // release below for good, so it is logged and teardown goes on.
+            try { _cts.Cancel(); }                                  // 2
+            catch (Exception ex) { Debug.LogException(ex); }
 
             await DrainAsync();                                     // 3
 
@@ -182,10 +250,20 @@ namespace Game.Assets
             _owned.Clear();
 
             for (var i = 0; i < _handles.Count; i++)                // 5
-                if (_handles[i].IsValid()) Addressables.Release(_handles[i]);
+            {
+                // A release can run foreign code (a Destroyed/Completed callback that throws): one bad
+                // handle must not strand the rest, the CTS disposal, or step 7.
+                try { if (_handles[i].IsValid()) Addressables.Release(_handles[i]); }
+                catch (Exception ex) { Debug.LogException(ex); }
+            }
             _handles.Clear();
 
             _cts.Dispose();                                         // 6
+
+            // A parent that is itself disposing owns its list (it is iterating it, then clears it): only
+            // a live parent is touched, so the parent's backwards loop never sees a concurrent removal.
+            if (_parent != null && !_parent._disposed)              // 7
+                _parent._children.Remove(this);
         }
 
         async UniTask DrainAsync()

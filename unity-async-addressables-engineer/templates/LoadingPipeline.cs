@@ -1,6 +1,7 @@
 // LoadingPipeline.cs — a staged loading flow whose stages are DATA, whose progress does not lie, and
 // whose failures are a return value instead of an exception in the UI layer.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 // Mechanism and citations: ../references/async-patterns.md §1 (stage graph, progress that does not lie)
 // and §6 (failure classification); ../references/profiling.md §4.3 (where the weights come from).
 //
@@ -38,7 +39,8 @@ namespace Game.Assets
     {
         Completed,
         Cancelled,          // the caller's token: a screen closed, the app quit
-        StoppedByStage,     // legitimate stop: consent declined, nothing to do, offline by choice
+        StoppedByStage,     // legitimate stop: consent declined, no disk space, offline by choice. NOT
+                            // "0 bytes to download" — cached on disk is not loaded; that run continues
         RetryableFailure,   // transport class: timeout, 5xx, dropped connection
         PermanentFailure    // content addressing / programmer error: InvalidKeyException & friends
     }
@@ -54,7 +56,9 @@ namespace Game.Assets
         public bool IsSuccess => Outcome == PipelineOutcome.Completed;
     }
 
-    public enum StageVerdict { Continue, Stop }   // Stop is NOT an error: 0 bytes, declined, already there
+    // Stop is NOT an error: consent declined, not enough space. It is also not "nothing to download": a
+    // stage with nothing to do returns Continue, because the stages after it still have all their work.
+    public enum StageVerdict { Continue, Stop }
 
     /// <summary>What a cancelled stage MEANS — cancellation is not one thing across a pipeline.</summary>
     public enum CancelMeaning
@@ -69,6 +73,9 @@ namespace Game.Assets
     {
         public IAssetScope Scope;   // owns every handle the stages produce
         public long WireBytes;      // written by the gate stage, read by telemetry
+        // Set by the gate: the bytes are already on disk — the download stage is skipped, every later
+        // stage still runs (on disk is not loaded).
+        public bool NothingToDownload;
         public string StopReason;   // set by a stage that returns StageVerdict.Stop
     }
 
@@ -115,6 +122,7 @@ namespace Game.Assets
         public async UniTask<PipelineResult> RunAsync(PipelineContext ctx, CancellationToken ct)
         {
             if (ctx == null) throw new ArgumentNullException(nameof(ctx));
+            ctx.StopReason = null;   // a context reused for a retry must not report the previous run's stop
             _lastReported = 0f;
             var total = 0f;
             for (var i = 0; i < _stages.Count; i++) total += Mathf.Max(_stages[i].Weight, 0f);
@@ -140,6 +148,9 @@ namespace Game.Assets
                     try
                     {
                         StageVerdict verdict;
+                        // A WALL-CLOCK span (Stopwatch), which is why it may enclose an await. It begins no
+                        // ProfilerMarker: a marker must close in the frame it opened, so markers belong
+                        // around a stage body's synchronous segments (LoadStageProbe.Sync), never out here.
                         using (_probe.Stage(stage.Name))
                             verdict = await stage.Body(ctx, new StageProgress(ReportGlobal, offset, weight),
                                                        stageCts.Token);
@@ -205,7 +216,7 @@ namespace Game.Assets
 
         /// <summary>The eight pipeline stages of ../references/async-patterns.md §1.1, minus the separate
         /// instantiate stage (folded into <c>load</c>), as a list you are meant to edit. The weights are
-        /// PLACEHOLDERS: real ones come from per-stage marker timings on the slowest
+        /// PLACEHOLDERS: real ones come from per-stage wall-clock timings on the slowest
         /// device (<see cref="LoadStageProbe.CopyWeightsInto"/>), and a table measured on a warm cache is
         /// wrong for a cold install — carry both and pick using the gate's byte count.</summary>
         public static List<LoadStage> BuildDefaultStages(
@@ -219,25 +230,51 @@ namespace Game.Assets
                 await OwnedAsync(Addressables.InitializeAsync(autoReleaseHandle: false), ct);
                 return StageVerdict.Continue;
             }, timeout: 30f),
-            // Cancel/timeout here means KEEP THE OLD CATALOG and continue — hence Skip. UpdateCatalogs blocks
-            // every other Addressables request while it runs: quiescent points only (content-update.md).
+            // Only the CHECK is skippable. Cancel/timeout while CheckForCatalogUpdates is awaited genuinely
+            // means KEEP THE OLD CATALOG and continue — nothing has been swapped yet — hence Skip, and the
+            // stage token and the 15 s ceiling only ever pre-empt that check. Once UpdateCatalogs has
+            // started it is awaited TO COMPLETION (CancellationToken.None, on purpose): Addressables has no
+            // cancel, so abandoning the await would not abort the swap — it would let the locator change
+            // underneath gate/download/load while they are already running. The lever that actually bounds
+            // a hung catalog request is the Addressables setting Catalog Download Timeout
+            // (CatalogRequestsTimeout), not this stage's token — and it is OFF unless you set it: the field
+            // defaults to 0 in AddressableAssetSettings.cs, the inspector tooltip reads "0 for no timeout",
+            // and ContentCatalogProvider assigns the web request's timeout only when the value is > 0
+            // [package source, 1.21.21 / 2.11.2 / 5.0.0]. A non-zero value is therefore REQUIRED for the
+            // update to have any bound at all; it is not a tuning option. UpdateCatalogs also blocks every
+            // other Addressables request while it runs, so this stage belongs at a quiescent point
+            // (content-update.md).
             Stage("catalog", 0.03f, async (ctx, p, ct) =>
             {
                 var updates = await OwnedAsync(Addressables.CheckForCatalogUpdates(autoReleaseHandle: false), ct);
-                if (updates != null && updates.Count > 0)
-                    await OwnedAsync(Addressables.UpdateCatalogs(updates, autoReleaseHandle: false), ct);
-                return StageVerdict.Continue;
+                if (updates == null || updates.Count == 0) return StageVerdict.Continue;
+                // Last exit before the point of no return: a cancel or timeout that landed as the check
+                // completed still means "keep the old catalog". RunAsync turns this throw into Cancelled
+                // for the caller's token and into Skip for the stage's own ceiling.
+                ct.ThrowIfCancellationRequested();
+                await OwnedAsync(Addressables.UpdateCatalogs(updates, autoReleaseHandle: false),
+                                 CancellationToken.None);   // non-cancellable by design, see above
+                return StageVerdict.Continue;   // RunAsync re-checks the caller's token at the next stage
             }, CancelMeaning.Skip, timeout: 15f),
             Stage("gate", 0.02f, async (ctx, p, ct) =>   // separate from "download" so the bar can say which
             {
                 var verdict = await gate.RequestAsync(cohort, ct);
                 ctx.WireBytes = verdict.WireBytes;
-                if (verdict.Decision == GateDecision.Ready) return StageVerdict.Continue;
-                ctx.StopReason = verdict.Decision.ToString();
+                // NothingToDownload is NOT a stop: the bytes are already ON DISK (every launch after the
+                // first), and on disk is not loaded — load / warm-up / activate still have all their work
+                // to do. Only the download stage is skipped. Assigned on every run, so a context reused for
+                // a retry never carries the previous run's answer into a cache that has since been cleared.
+                ctx.NothingToDownload = verdict.Decision == GateDecision.NothingToDownload;
+                if (verdict.Decision == GateDecision.Ready || ctx.NothingToDownload) return StageVerdict.Continue;
+                ctx.StopReason = verdict.Decision.ToString();   // declined, no space: real product states
                 return StageVerdict.Stop;
             }),
             Stage("download", 0.63f, async (ctx, p, ct) =>
             {
+                // The gate found 0 bytes to fetch: start no download operation, fill this stage's slice of
+                // the bar and move on. (No existence probe is lost by skipping: a key that resolves to
+                // nothing never reaches here, GetDownloadSizeAsync fails it with InvalidKeyException.)
+                if (ctx.NothingToDownload) { p.Report(1f); return StageVerdict.Continue; }
                 // KeyResolvesToNothing is a build error, not transport: stop instead of "fetched 0 bytes, fine".
                 if (await gate.DownloadAsync(cohort, new DownloadFraction(p), ct) == GateDecision.KeyResolvesToNothing)
                 { ctx.StopReason = nameof(GateDecision.KeyResolvesToNothing); return StageVerdict.Stop; }

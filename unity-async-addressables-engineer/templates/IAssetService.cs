@@ -1,7 +1,8 @@
 // IAssetService.cs — the service seam.
 //
 // Reference implementation sketch for the unity-async-addressables-engineer skill.
-// NOT compiled or tested in this repository. Adapt it; validate every version-scoped comment against
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it; validate every version-scoped comment against
 // your project's package pins first (procedure: ../references/sources.md).
 //
 // Why the seam exists at all (../references/asset-ownership.md §2): the load-bearing property is not
@@ -40,16 +41,26 @@ namespace Game.Assets
     /// fields in a ScriptableObject catalog (GUID-based, so renames survive, and enumerable for preload
     /// planning). Raw string literals at call sites are acceptable only inside this assembly's tests.
     /// </para>
+    /// <para>
+    /// <typeparamref name="T"/> is part of the identity, not decoration: the service's registry is keyed
+    /// by (address, requested type), so the claim taken through an <c>AssetId&lt;Sprite&gt;</c> is found
+    /// again — by <c>TryGet</c>, by <c>Release</c> — only through an <c>AssetId&lt;Sprite&gt;</c>.
+    /// </para>
     /// </summary>
     public readonly struct AssetId<T> where T : UnityEngine.Object
     {
         public readonly string Key;
         public AssetId(string key) { Key = key; }
+        /// <summary>The address alone, for the download-cohort methods. Never a way back into the
+        /// registry: it has dropped the type the registry is keyed by.</summary>
         public AssetId Untyped => new AssetId(Key);
         public override string ToString() => Key;
     }
 
-    /// <summary>Type-erased <see cref="AssetId{T}"/>, for list-shaped APIs (preload, download).</summary>
+    /// <summary>A key with no type: an address OR a label. Used only by the download-cohort methods
+    /// (<see cref="IAssetService.GetDownloadSizeAsync"/> / <see cref="IAssetService.DownloadAsync"/>),
+    /// which move bundles to disk and load no typed object. Everything that touches the registry —
+    /// load, preload, TryGet, release — takes the typed <see cref="AssetId{T}"/>.</summary>
     public readonly struct AssetId
     {
         public readonly string Key;
@@ -79,15 +90,21 @@ namespace Game.Assets
         /// </summary>
         /// <remarks>
         /// OWNERSHIP: the service owns the Addressables handle; the caller owns one claim and owes
-        /// exactly one <see cref="Release(AssetId)"/> for it — normally by handing the matching
+        /// exactly one <see cref="Release{T}(AssetId{T})"/> for it — normally by handing the matching
         /// <see cref="AcquireAsync{T}"/> lease to its scope instead. (The interface sketch in
         /// ../references/asset-ownership.md §2 shows <c>LoadAsync</c> as "caller owes nothing" because
         /// there the <i>scope</i> registry holds the handle. Here the registry lives inside the
         /// service, so the caller owes the claim. Pick one convention per project; never both.)
         /// <para>
+        /// IDENTITY: an entry is (address, <typeparamref name="T"/>). <c>LoadAsync&lt;Sprite&gt;</c> and
+        /// <c>LoadAsync&lt;Texture2D&gt;</c> on one address are two entries — two Addressables handles,
+        /// two claim counts — because they are two different objects: the type argument participates in
+        /// location matching and decides WHICH object of a multi-object asset comes back.
+        /// </para>
+        /// <para>
         /// CANCELLATION: cancels this caller's await only. The Addressables operation cannot be
         /// cancelled in any shipped version (there is no Cancel/Abort member on AsyncOperationHandle,
-        /// 1.x–4.x); it runs to completion, and other waiters on the same key are unaffected. On
+        /// 1.x–4.x); it runs to completion, and other waiters on the same entry are unaffected. On
         /// cancellation the implementation unwinds <i>this</i> caller's claim and throws
         /// <see cref="OperationCanceledException"/>; the shared handle is not released.
         /// </para>
@@ -115,8 +132,10 @@ namespace Game.Assets
         /// True if the asset is already resident, without starting any load.
         /// </summary>
         /// <remarks>
-        /// OWNERSHIP: grants none. It answers "is this here right now", so gameplay can stay
-        /// synchronous and "load in Update" stops being expressible. If the caller needs the asset to
+        /// OWNERSHIP: grants none. It answers "is this here right now, loaded as
+        /// <typeparamref name="T"/>" (an entry loaded as <c>Texture2D</c> is not a hit for
+        /// <c>TryGet&lt;Sprite&gt;</c>), so gameplay can stay synchronous and "load in Update" stops
+        /// being expressible. If the caller needs the asset to
         /// <i>stay</i> resident it must take a claim (<see cref="LoadAsync{T}"/> /
         /// <see cref="AcquireAsync{T}"/>). Returns false for an asset whose bundle was unloaded
         /// underneath the registry (a destroyed UnityEngine.Object compares == null).
@@ -133,7 +152,8 @@ namespace Game.Assets
         /// <c>trackHandle: true</c> wires the instance-&gt;handle map <c>ReleaseInstance</c> needs;
         /// scene-unload cleanup is a separate, flag-independent mechanism that only fires for instances
         /// already destroyed with that scene — do not rely on it
-        /// (../references/asset-ownership.md §3). <see cref="Release(AssetId)"/> does NOT apply to instances.
+        /// (../references/asset-ownership.md §3). <see cref="Release{T}(AssetId{T})"/> does NOT apply to
+        /// instances.
         /// <para>
         /// WHEN THIS IS THE WRONG METHOD: anything spawned often. One operation per spawn, one release
         /// obligation per spawn, and ≥1 frame of latency. For spawn-heavy content use
@@ -161,16 +181,27 @@ namespace Game.Assets
         /// Loads a set of assets into memory ahead of time, taking <b>one claim per id</b>.
         /// </summary>
         /// <remarks>
-        /// OWNERSHIP: identical to N <see cref="LoadAsync{T}"/> calls — the caller owes one
-        /// <see cref="Release(AssetId)"/> per id (or disposes the scope that took them). This is a
-        /// <i>memory</i> operation; see <see cref="DownloadAsync"/> for the disk/network stage.
+        /// OWNERSHIP, ALL OR NOTHING: on success it is identical to N <see cref="LoadAsync{T}"/> calls —
+        /// the caller owes one <see cref="Release{T}(AssetId{T})"/> per id, with the same
+        /// <typeparamref name="T"/>. On cancellation or failure every claim this call took is dropped
+        /// before the exception escapes, so the caller owes nothing and never has to work out how far
+        /// the call got. This is a <i>memory</i> operation; see <see cref="DownloadAsync"/> for the
+        /// disk/network stage. Do not mutate <paramref name="ids"/> while the call is in flight: the
+        /// unwind releases by reading it again.
+        /// <para>TYPED ON PURPOSE: preload goes through the typed <see cref="LoadAsync{T}"/>, so it warms
+        /// exactly the (address, <typeparamref name="T"/>) entry a later <c>LoadAsync&lt;T&gt;</c> /
+        /// <c>TryGet&lt;T&gt;</c> hits. The type argument participates in location matching and decides
+        /// WHICH object of a multi-object asset you get: a sprite address preloaded as
+        /// <c>UnityEngine.Object</c> yields the main asset, a <c>Texture2D</c>, which is not what
+        /// <c>LoadAsync&lt;Sprite&gt;</c> asks for. A mixed set is one call per type.</para>
         /// <para>PROGRESS: reported per completed item, not per byte. Byte progress for downloads comes
         /// from <c>GetDownloadStatus()</c>, not from <c>PercentComplete</c>.</para>
         /// <para>CONCURRENCY: the reference implementation loads sequentially on purpose. Breadth beyond
         /// Max Concurrent Web Requests ("set this value between 2 and 4") buys queueing, not
         /// throughput, while multiplying peak memory and in-flight handle count.</para>
         /// </remarks>
-        UniTask PreloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress, CancellationToken ct);
+        UniTask PreloadAsync<T>(IReadOnlyList<AssetId<T>> ids, IProgress<float> progress, CancellationToken ct)
+            where T : UnityEngine.Object;
 
         /// <summary>
         /// Bytes still to download for these keys/labels, dependencies included.
@@ -201,16 +232,30 @@ namespace Game.Assets
         UniTask DownloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress, CancellationToken ct);
 
         /// <summary>
-        /// Drops one claim taken by <see cref="LoadAsync{T}"/> / <see cref="PreloadAsync"/>.
+        /// Drops one claim taken by <see cref="LoadAsync{T}"/> / <see cref="PreloadAsync{T}"/>, on the
+        /// entry for (address, <typeparamref name="T"/>) — pass the id the claim was taken with.
         /// </summary>
         /// <remarks>
         /// Reaching zero claims does NOT unload. Refcount-zero eviction with no hysteresis is the
         /// documented asset-churn case: release the last live asset of a bundle and immediately reload
         /// anything from that bundle, and Unity unloads and reloads the whole bundle [Addressables
         /// 1.22 / 2.7]. Zero-claim entries become eligible; the implementation unloads them when the
-        /// owner asks, at a phase boundary. Extra calls beyond the claims taken are ignored rather than
-        /// over-decrementing Addressables' count.
+        /// owner asks, at a phase boundary.
+        /// <para>
+        /// THIS IS PER ENTRY, NOT PER CONSUMER — it is not safe to call twice. The only guard is that the
+        /// claim count never goes below zero, which protects <i>Addressables'</i> count from being
+        /// over-decremented; it does not protect other consumers' claims. A surplus call is ignored only
+        /// once the count is already zero (or the id names no entry). If consumer A calls
+        /// <c>Release</c> twice while consumer B still holds a claim, A's second call drops B's claim,
+        /// and the next trim unloads an asset B is still using.
+        /// </para>
+        /// <para>
+        /// The only per-consumer-idempotent path is a lease (<see cref="AcquireAsync{T}"/>): it drops
+        /// its one claim once, however often it is disposed. So confine <c>LoadAsync</c> +
+        /// <c>Release</c> to code that cannot hold an <see cref="IDisposable"/>, and everywhere else
+        /// prefer handing leases to a scope.
+        /// </para>
         /// </remarks>
-        void Release(AssetId id);
+        void Release<T>(AssetId<T> id) where T : UnityEngine.Object;
     }
 }

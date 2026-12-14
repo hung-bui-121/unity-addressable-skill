@@ -1,5 +1,6 @@
 // PrefabPool.cs — load once, retain ONE reference to the prefab, instantiate many.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 //
 // WHAT THIS POOL OWNS
 //   1. exactly one reference to the prefab asset — either a lease on the keyed AssetService (model A) or
@@ -67,13 +68,16 @@ namespace Game.Assets
         /// whoever performed the load and the destroy ordering is structural rather than conventional.
         /// </summary>
         /// <remarks>
-        /// <c>ResourceManager.Acquire</c> "increments the reference count of the operation handle" and the
-        /// generic overload "returns a new handle to the operation that must also be released" — this
-        /// pool releases that new handle, and only that one, in <see cref="Dispose"/>. Call
-        /// <c>ResourceManager.Acquire</c> BEFORE hand-off, never after: incrementing an operation whose
-        /// count already reached zero throws
+        /// <c>ResourceManager.Acquire</c> "increments the reference count of the operation handle". This
+        /// constructor calls the NON-generic overload, <c>void Acquire(AsyncOperationHandle)</c>, because
+        /// it exists on every Addressables version; the generic overload — which "returns a new handle to
+        /// the operation that must also be released" — exists only in 1.22.2+ (1.x line) and 2.2.2+
+        /// (2.x line), and what it returns is a copy of the same handle struct. Either way the pool holds
+        /// one copy as the receipt for its +1 and releases that reference, and only that one, in
+        /// <see cref="Dispose"/>. Call <c>ResourceManager.Acquire</c> BEFORE hand-off, never after:
+        /// incrementing an operation whose count already reached zero throws
         /// <c>"Cannot increment reference count on operation … because it has already been destroyed"</c>.
-        /// <para>Do not mix models: a project whose service keeps one handle per key AND calls
+        /// <para>Do not mix models: a project whose service keeps one handle per entry AND calls
         /// <c>ResourceManager.Acquire</c> per consumer has two counters, and one of them will be wrong
         /// (../references/asset-ownership.md §4).</para>
         /// <para>maxSize has no quotable default; pass measured peak concurrency
@@ -87,10 +91,18 @@ namespace Game.Assets
             if (loadedPrefab.Status != AsyncOperationStatus.Succeeded)
                 throw new ArgumentException($"prefab handle has not succeeded: {loadedPrefab.Status}", nameof(loadedPrefab));
 
-            _ownHandle = Addressables.ResourceManager.Acquire(loadedPrefab);   // +1, ours to release
-            _prefab = _ownHandle.Result;
+            _prefab = loadedPrefab.Result;
             _root = root;
-            _pool = BuildPool(defaultCapacity, maxSize);
+            _pool = BuildPool(defaultCapacity, maxSize);   // can throw: ObjectPool rejects maxSize <= 0
+
+            // The +1 comes LAST, after everything that can throw: a constructor that throws leaves no
+            // object to Dispose, so a reference taken any earlier would have no owner and no release.
+            // The non-generic Acquire: +1 on the OPERATION, on every Addressables version. The generic
+            // Acquire<TObject> [1.22.2+ / 2.2.2+] is literally `InternalOp.IncrementReferenceCount();
+            // return this;` — the same +1 plus a copy of the same struct — so taking the copy ourselves
+            // is the same thing and also compiles below those versions.
+            Addressables.ResourceManager.Acquire((AsyncOperationHandle)loadedPrefab);
+            _ownHandle = loadedPrefab;   // our stored copy is the receipt for that +1: ours to release
         }
 
         ObjectPool<GameObject> BuildPool(int defaultCapacity, int maxSize) =>
@@ -113,7 +125,10 @@ namespace Game.Assets
         /// <remarks>
         /// OWNERSHIP: on success the returned pool owns the lease and the caller owns the pool — hand it
         /// to the scope (<c>scope.Own(pool)</c>) so teardown order is enforced by the scope. On failure or
-        /// cancellation nothing is returned and nothing leaks: the lease is disposed before rethrowing.
+        /// cancellation nothing is returned and nothing leaks. Which object cleans up depends on how far
+        /// construction got: if the pool never existed, the lease is disposed here; once the pool exists
+        /// it owns the lease, so a throwing warm-up disposes the POOL — instances destroyed first, then
+        /// the lease dropped, exactly once — before rethrowing.
         /// </remarks>
         public static async UniTask<PrefabPool> CreateAsync(IAssetService assets, AssetId<GameObject> id,
                                                            Transform root, int prewarm, int maxSize,
@@ -130,7 +145,18 @@ namespace Game.Assets
                 lease.Dispose();   // the pool never existed, so nobody else will drop this claim
                 throw;
             }
-            pool.Warm(prewarm);
+            try
+            {
+                pool.Warm(prewarm);
+            }
+            catch
+            {
+                // The pool exists and owns the lease now, and the caller will never receive it. Dispose
+                // the POOL, not the lease: that destroys what Warm already instantiated and then drops
+                // the claim, in that order and once.
+                pool.Dispose();
+                throw;
+            }
             return pool;
         }
 
@@ -148,14 +174,25 @@ namespace Game.Assets
         /// during warm-up rather than during gameplay — usually what you want, occasionally not.</para>
         /// <para><c>defaultCapacity</c> does not pre-instantiate (documented —
         /// ../references/asset-ownership.md §10); this method is the warm-up.</para>
+        /// <para>If an instantiate throws part-way, the instances already taken are still parked in the
+        /// pool before the exception leaves — so the pool, not a local buffer, owns them and
+        /// <see cref="Dispose"/> can destroy them.</para>
         /// </remarks>
         public void Warm(int count)
         {
             ThrowIfDisposed();
             _warmBuffer.Clear();
-            for (var i = 0; i < count; i++) _warmBuffer.Add(_pool.Get());
-            for (var i = 0; i < _warmBuffer.Count; i++) _pool.Release(_warmBuffer[i]);
-            _warmBuffer.Clear();
+            try
+            {
+                for (var i = 0; i < count; i++) _warmBuffer.Add(_pool.Get());
+            }
+            finally
+            {
+                // Also on a throw: an instance left checked out here would be invisible to Dispose
+                // (Clear() only destroys what is IN the pool) and would outlive the prefab reference.
+                for (var i = 0; i < _warmBuffer.Count; i++) _pool.Release(_warmBuffer[i]);
+                _warmBuffer.Clear();
+            }
         }
 
         /// <summary>Takes an instance. Synchronous — no Addressables involvement, no frame of latency.</summary>

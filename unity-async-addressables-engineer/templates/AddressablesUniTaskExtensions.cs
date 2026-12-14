@@ -1,5 +1,6 @@
 // AddressablesUniTaskExtensions.cs — the thin glue, and nothing more.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 //
 // This file wraps ONLY verified UniTask surface. The awaiter itself lives in UniTask
 // (Plugins/UniTask/Runtime/External/Addressables/AddressablesAsyncExtensions.cs), is gated on the

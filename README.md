@@ -61,5 +61,7 @@ Three properties are deliberate:
 - **Evidence-led.** Packing and performance conclusions ask for the Build Layout Report or a profiler capture
   rather than asserting a verdict, and hypotheses are labelled as hypotheses.
 
-`templates/` is **not compiled or tested** in this repository. Treat the files as starting points to adapt
-and validate against your own Unity, Addressables and UniTask versions.
+`templates/` is **type-checked but never run**: the files compile without errors against UniTask 2.5.11
+and Addressables 1.21.21 / 2.11.2 / 5.0.0 (see [`tools/compile_templates.py`](tools/compile_templates.py)),
+and none of them has executed in a Unity player. Treat them as starting points to adapt and validate
+against your own Unity, Addressables and UniTask versions.

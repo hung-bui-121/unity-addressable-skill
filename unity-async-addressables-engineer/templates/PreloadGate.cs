@@ -1,6 +1,7 @@
 // PreloadGate.cs — the download gate: resolve, size, decide against a policy, download, and own every
 // handle involved.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 // Mechanism and citations: ../references/remote-content.md §4.6 (preflight: size, space, consent),
 // ../references/addressables-runtime.md §6 (API contract), ../references/async-patterns.md §1.1 (pipeline
 // stages 3 and 4 — the size/consent gate, then the download — are different stages, with different
@@ -36,6 +37,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using Cysharp.Threading.Tasks;
 using UnityEngine.AddressableAssets;
@@ -221,8 +223,14 @@ namespace Game.Assets
                     // ToUniTask completes as SUCCESS for an invalid handle, while Status/OperationException
                     // are exact. Both go through InternalOp, hence the IsValid() guard.
                     if (download.IsValid() && download.Status == AsyncOperationStatus.Failed)
-                        throw download.OperationException
-                              ?? new InvalidOperationException("download failed with no OperationException");
+                    {
+                        // Rethrow the operation's OWN exception object without resetting its stack trace —
+                        // a bare `throw ex` would restart the trace at this line (same reason UniTask
+                        // rethrows handle failures through ExceptionDispatchInfo). Throw() never returns.
+                        var failure = download.OperationException;
+                        if (failure != null) ExceptionDispatchInfo.Capture(failure).Throw();
+                        throw new InvalidOperationException("download failed with no OperationException");
+                    }
 
                     if (download.IsValid())
                     {

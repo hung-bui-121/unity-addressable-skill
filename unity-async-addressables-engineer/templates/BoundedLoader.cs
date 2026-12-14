@@ -1,6 +1,7 @@
 // BoundedLoader.cs — bounded-concurrency fan-out over N keys: ordered results, one token, an explicit
 // failure policy, and no unowned handle on any path.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 // Mechanism and citations: ../references/async-patterns.md §2 (limiters, degree, the WhenAll trap),
 // ../references/asset-ownership.md §4 (ownership models).
 //
@@ -33,6 +34,7 @@
 
 using System;
 using System.Collections.Generic;
+using System.Runtime.ExceptionServices;
 using System.Threading;
 using Cysharp.Threading.Tasks;
 using UnityEngine;
@@ -171,7 +173,10 @@ namespace Game.Assets
                 // cancellation. The caller receives nothing on this path, so nobody else can.
                 for (var i = 0; i < count; i++) ReleaseSlot(i);
                 if (cancelled) throw new OperationCanceledException(ct);
-                throw FirstError(errors);   // the original typed exception, not a wrapper
+                // The original typed exception, not a wrapper — and through ExceptionDispatchInfo, because
+                // it was genuinely thrown inside a worker: a bare `throw ex` would restart its stack trace
+                // here and lose where the load failed. Throw() never returns.
+                ExceptionDispatchInfo.Capture(FirstError(errors)).Throw();
             }
             return new BoundedLoadBatch<T>(handles, assets, errors);
 
@@ -232,10 +237,16 @@ namespace Game.Assets
                 assets[i] = null;       // from releasing a second time (that throws)
             }
 
-            void Report()   // a progress sink is user code: keep it trivial, because a sink that THROWS
-            {               // would break the never-throws invariant the accounting above depends on
+            // A progress sink is USER CODE and may throw. Report() is called from inside the workers —
+            // twice from catch blocks — so an exception escaping here would escape a worker, break the
+            // never-throws invariant, fail-fast the WhenAll and skip the accounting above. It is therefore
+            // contained and logged: progress is cosmetic, ownership is not. Keep the sink trivial anyway.
+            void Report()
+            {
                 done++;
-                progress?.Report(count == 0 ? 1f : (float)done / count);
+                if (progress == null) return;
+                try { progress.Report(count == 0 ? 1f : (float)done / count); }
+                catch (Exception ex) { Debug.LogException(ex); }
             }
         }
 

@@ -1,10 +1,13 @@
 // AssetLease.cs — the borrow token returned by IAssetService.AcquireAsync.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 //
-// WHAT A LEASE OWNS: exactly one claim on one registry entry. It does NOT own the AsyncOperationHandle
-// (AssetService does), it does NOT own the asset, and it does NOT own any instance made from the asset.
-// Disposing it drops that one claim and nothing else — which is why two leases on the same key are
-// correct rather than a double release.
+// WHAT A LEASE OWNS: exactly one claim on one registry entry — the entry for (address, T), which is why
+// it keeps the TYPED id. It does NOT own the AsyncOperationHandle (AssetService does), it does NOT own
+// the asset, and it does NOT own any instance made from the asset. Disposing it drops that one claim and
+// nothing else — which is why two leases on the same entry are correct rather than a double release. It
+// is also the only per-consumer-idempotent release there is: IAssetService.Release is per entry, so a
+// second call there drops somebody else's claim, while a second Dispose here does nothing.
 //
 // WHEN A LEASE IS THE RIGHT MODEL: the lifetime is genuinely lexical — a cutscene, an export routine, a
 // one-shot fullscreen loader, an async init step. Then the release site is unmissable and a missing
@@ -58,7 +61,7 @@ namespace Game.Assets
     public sealed class AssetLease<T> : IAssetLease<T> where T : UnityEngine.Object
     {
         readonly IAssetService _service;
-        readonly AssetId _id;
+        readonly AssetId<T> _id;   // typed: the registry entry is (address, T), and Release looks it up by both
         T _value;
         bool _disposed;
 
@@ -66,8 +69,9 @@ namespace Game.Assets
         /// lease existed; this constructor takes no reference of its own.</param>
         /// <param name="service">The single owner of the underlying handle. The lease calls back into it
         /// exactly once, from <see cref="Dispose"/>.</param>
-        /// <param name="id">The claim this lease will drop. Must be the id the claim was taken for.</param>
-        public AssetLease(T value, IAssetService service, AssetId id)
+        /// <param name="id">The claim this lease will drop. Must be the typed id the claim was taken
+        /// with: the same address under another <typeparamref name="T"/> names another entry.</param>
+        public AssetLease(T value, IAssetService service, AssetId<T> id)
         {
             _value = value ?? throw new ArgumentNullException(nameof(value));
             _service = service ?? throw new ArgumentNullException(nameof(service));
@@ -111,7 +115,7 @@ namespace Game.Assets
             if (_disposed) return;
             _disposed = true;
             _value = null;
-            _service.Release(_id);
+            _service.Release(_id);   // the typed Release<T>: drops the claim on the (address, T) entry
         }
     }
 
@@ -119,12 +123,13 @@ namespace Game.Assets
     /// Optional: an async-disposable lease, for projects whose teardown must await something.
     /// </summary>
     /// <remarks>
-    /// TODO(verify) before using this shape: whether <c>await using</c> binds to a type exposing
-    /// <c>UniTask DisposeAsync()</c> in your project. It requires either <c>System.IAsyncDisposable</c>
-    /// (check Project Settings → Player → API Compatibility Level) or UniTask's own async-disposable
-    /// interface — confirm the interface name in your installed UniTask copy under
-    /// <c>Plugins/UniTask/Runtime/</c> before declaring it; do not assume it from this comment. Compile
-    /// a one-line spike; the answer is version- and settings-dependent.
+    /// <c>await using</c> works on this type. C# 8 binds <c>await using</c> by PATTERN — an accessible
+    /// <c>DisposeAsync()</c> whose result can be awaited — so <c>UniTask DisposeAsync()</c> is enough, and
+    /// <c>System.IAsyncDisposable</c> (whose method returns <c>ValueTask</c>) is not needed. The class
+    /// also implements UniTask's own <c>IUniTaskAsyncDisposable</c> (namespace
+    /// <c>Cysharp.Threading.Tasks</c>; one member, <c>UniTask DisposeAsync()</c>), so it can be handed to
+    /// anything that tears down async-disposables through that interface, and <c>await using</c> binds
+    /// through the interface as well. Both forms compile against UniTask 2.5.11.
     /// <para>
     /// The plain <see cref="AssetLease{T}"/> above avoids the question entirely, and asset release has
     /// nothing to await. Reach for an async lease only when disposal genuinely awaits — for example a
@@ -132,7 +137,7 @@ namespace Game.Assets
     /// been activated to be unloaded" [Addressables 2.7].
     /// </para>
     /// </remarks>
-    public sealed class AsyncAssetLease<T> where T : UnityEngine.Object
+    public sealed class AsyncAssetLease<T> : IUniTaskAsyncDisposable where T : UnityEngine.Object
     {
         readonly Func<UniTask> _releaseAsync;
         readonly T _value;

@@ -1,14 +1,16 @@
 // AssetService.cs — reference implementation of IAssetService.
-// NOT compiled or tested in this repository. Adapt it, then validate against your package pins.
+// Type-checked outside the Editor against UniTask 2.5.11 and Addressables 1.21.21 / 2.11.2 / 5.0.0
+// (details in README.md); never run or tested. Adapt it, then validate against your package pins.
 // Mechanism and citations: ../references/asset-ownership.md, ../references/addressables-runtime.md.
 //
 // INVARIANTS. Break one and the comments below stop being true.
 // I1  Ownership is assigned before the first await: LoadAssetAsync queues the operation immediately and no
 //     shipped version (1.x-4.x) can cancel it, so nothing awaitable or throwable sits between handle
 //     creation and the statement that stores it. That is why LoadAsync is NOT an async method.
-// I2  One handle per key, in one field, released from one place (ReleaseEntry). Release is idempotent at
-//     the OWNER (Entry.Released), never at the handle: the handle is a struct whose Release() nulls only
-//     the local copy, and a second release after the operation is destroyed throws a bare
+// I2  One handle per registry entry — per (address, requested type) — in one field, released from one
+//     place (ReleaseEntry). Release is idempotent at the OWNER (Entry.Released), never at the handle: the
+//     handle is a struct whose Release() nulls only the local copy, and a second release after the
+//     operation is destroyed throws a bare
 //     System.Exception("Attempting to use an invalid operation handle").
 // I3  Entry.Claims (game refcount) and Addressables' refcount are different numbers, never evidence for
 //     each other. Model (A) of asset-ownership.md §4: consumers hold claims and never see a handle. Do NOT
@@ -20,8 +22,12 @@
 //     shared handle (others may still be waiting).
 // I6  Nothing outside this class calls Addressables.Release for keyed assets. Enforce with an asmdef
 //     boundary so the compiler is the reviewer.
-// One address maps to one runtime type; a resident entry of another type is a programmer error thrown
-// synchronously. If an address must load as two types, key the registry by (address, type).
+// The registry is keyed by (address, requested type) — the pair LoadAssetAsync<T> itself selects by, and
+// the pair ResourceManager keys its own operation cache by (LocationCacheKey(location, desiredType)). One
+// address can therefore be resident as two types at once: LoadAsync<Sprite> and LoadAsync<Texture2D> are
+// two entries with two handles and separate claims, because they are two different objects (the
+// sub-asset and the main asset). The price: TryGet and Release find an entry only under the T its claim
+// was taken with.
 
 using System;
 using System.Collections;
@@ -36,9 +42,33 @@ namespace Game.Assets
 {
     public sealed class AssetService : IAssetService, IDisposable
     {
+        /// <summary>Registry identity: the address AND the type it was requested as. Ordinal on the
+        /// address, reference equality on the Type. <c>IEquatable</c> so the dictionary and the idle set
+        /// compare without boxing.</summary>
+        readonly struct EntryKey : IEquatable<EntryKey>
+        {
+            public readonly string Address;
+            public readonly Type Type;
+            public EntryKey(string address, Type type) { Address = address; Type = type; }
+
+            public bool Equals(EntryKey other) =>
+                ReferenceEquals(Type, other.Type)
+                && string.Equals(Address, other.Address, StringComparison.Ordinal);
+            public override bool Equals(object obj) => obj is EntryKey other && Equals(other);
+            public override int GetHashCode()
+            {
+                unchecked   // string.GetHashCode is ordinal, Type.GetHashCode is per runtime type object
+                {
+                    const int HASH_MULTIPLIER = 397;
+                    return ((Address != null ? Address.GetHashCode() : 0) * HASH_MULTIPLIER)
+                           ^ (Type != null ? Type.GetHashCode() : 0);
+                }
+            }
+        }
+
         sealed class Entry
         {
-            public string Key;
+            public EntryKey Key;                  // (address, requested type); Key.Address for messages
             public AsyncOperationHandle Handle;   // the ONLY stored copy. Typed->untyped conversion adds no
                                                   // reference: a second key to the same lock, not a lease.
             public UnityEngine.Object Asset;      // set on success; read by TryGet and resident hits
@@ -47,8 +77,8 @@ namespace Game.Assets
             public bool Released;                 // owner-level idempotence (I2)
         }
 
-        readonly Dictionary<string, Entry> _entries = new Dictionary<string, Entry>();
-        readonly HashSet<string> _idle = new HashSet<string>();   // Claims == 0, retained until Trim()
+        readonly Dictionary<EntryKey, Entry> _entries = new Dictionary<EntryKey, Entry>();
+        readonly HashSet<EntryKey> _idle = new HashSet<EntryKey>();   // Claims == 0, retained until Trim()
         readonly List<Entry> _scratch = new List<Entry>();
         readonly Action<Exception> _onLoadFailed;
         int _liveInstances;
@@ -78,35 +108,54 @@ namespace Game.Assets
             //   first leaks even with autoReleaseWhenCanceled: true (UniTask #684, 2.5.2 -> 2.5.11 and
             //   master). That is the cancel-storm leak in fast UI navigation.
 
-            if (_entries.TryGetValue(id.Key, out var existing))
+            // A null address used to be rejected by the string-keyed dictionary; the struct key would let
+            // it through to Addressables, so say it here: this is a default(AssetId<T>), never a load.
+            if (id.Key == null)
+                throw new ArgumentNullException(nameof(id), "AssetId has no key (default(AssetId<T>)?)");
+
+            // typeof(T) is half of the identity: the same address requested as another type is another
+            // entry (another object), never a type mismatch on this one.
+            var key = new EntryKey(id.Key, typeof(T));
+            if (_entries.TryGetValue(key, out var existing))
             {
                 existing.Claims++;              // game refcount only: no second Addressables reference (I3)
-                _idle.Remove(id.Key);
+                _idle.Remove(key);
 
                 if (existing.Pending == null)
                 {
-                    if (existing.Asset is T resident)
+                    // Unity's != null first: it is also false for an asset DESTROYED underneath us, which
+                    // a bare `is T` would happily hand out as resident.
+                    if (existing.Asset != null && existing.Asset is T resident)
                         return UniTask.FromResult(resident);   // no await, no new handle, no frame cost
+                    // The entry was loaded AS T, so getting here means a dead asset reference, and every
+                    // way to one is outside this class (I6): its bundle unloaded underneath the registry (a
+                    // foreign release, AssetBundle.Unload(true)), or the object itself destroyed
+                    // (Object.DestroyImmediate(asset, true), Resources.UnloadAsset). Not papered over with a
+                    // reload: the outside destroy is the bug. The entry stays unusable — every load of it
+                    // throws here — until its remaining claims drop to zero and Trim() evicts it; only then
+                    // does a load start a fresh entry.
                     ReleaseClaim(existing);                    // unwind the claim we just took
                     throw new InvalidOperationException(
-                        $"Address '{id.Key}' is resident as {existing.Asset?.GetType().Name ?? "null"}, " +
-                        $"requested as {typeof(T).Name}. One address -> one type in this registry.");
+                        $"Address '{id.Key}' is registered as a resident {typeof(T).Name}, but its asset " +
+                        "reference is null or destroyed: something outside AssetService unloaded its bundle " +
+                        "or destroyed the object. The entry stays unusable until its claims are released " +
+                        "and Trim() runs.");
                 }
                 return AwaitClaimAsync<T>(existing, existing.Pending.Task, ct);
             }
 
             var entry = new Entry
             {
-                Key = id.Key,
+                Key = key,
                 Claims = 1,
                 Pending = new UniTaskCompletionSource<UnityEngine.Object>(),  // awaitable many times,
             };                                                               // from many callers
-            _entries.Add(id.Key, entry);
+            _entries.Add(key, entry);
             var pending = entry.Pending.Task;   // captured before anything can complete it
 
             AsyncOperationHandle<T> handle;
             try { handle = Addressables.LoadAssetAsync<T>(id.Key); }   // operation queued NOW
-            catch { _entries.Remove(id.Key); throw; }                  // nothing created, nothing to release
+            catch { _entries.Remove(key); throw; }                     // nothing created, nothing to release
             entry.Handle = handle;              // OWNER ASSIGNED (I1). No await, nothing throwable, between.
 
             DriveAsync(entry, handle).Forget(_onLoadFailed);
@@ -148,8 +197,11 @@ namespace Game.Assets
                 // not: the Entry owned the handle before anyone awaited (I1/I5).
                 var asset = await pending.AttachExternalCancellation(ct);
                 if (asset is T typed) return typed;
+                // Defensive, assert-style: the entry's key carries typeof(T), so its one shared load was
+                // started as LoadAssetAsync<T> and this cannot fail unless the registry's keying is broken.
                 throw new InvalidOperationException(
-                    $"Address '{entry.Key}' loaded as {asset?.GetType().Name ?? "null"}, requested as {typeof(T).Name}.");
+                    $"Address '{entry.Key.Address}' loaded as {asset?.GetType().Name ?? "null"}, " +
+                    $"requested as {typeof(T).Name}: the registry entry is keyed by another type.");
             }
             catch
             {
@@ -165,15 +217,16 @@ namespace Game.Assets
             where T : UnityEngine.Object
         {
             var asset = await LoadAsync(id, ct);   // takes the claim; unwinds it on cancel/fault
-            return new AssetLease<T>(asset, this, id.Untyped);   // disposal drops exactly that claim
+            return new AssetLease<T>(asset, this, id);   // typed id: disposal drops exactly that claim
         }
 
         public bool TryGet<T>(AssetId<T> id, out T asset) where T : UnityEngine.Object
         {
             // e.Asset != null also filters an asset destroyed by a bundle unload underneath us: Unity's
             // == null covers destroyed objects.
-            if (_entries.TryGetValue(id.Key, out var e) && e.Pending == null && e.Asset != null
-                && e.Asset is T typed)
+            // (address, T): an entry loaded as another type is a different entry, so not a hit here.
+            if (_entries.TryGetValue(new EntryKey(id.Key, typeof(T)), out var e) && e.Pending == null
+                && e.Asset != null && e.Asset is T typed)
             {
                 asset = typed;
                 return true;
@@ -193,8 +246,8 @@ namespace Game.Assets
             // trackHandle: true wires the instance -> handle map ReleaseInstance needs; scene-unload
             // cleanup is a separate, flag-independent mechanism that only fires for instances already
             // destroyed with that scene — do not rely on it (../references/asset-ownership.md §3). This
-            // operation is NOT in the per-key registry: every InstantiateAsync call is its own operation
-            // with its own refcount [Addressables 1.17], so "one handle per key" does not apply to it.
+            // operation is NOT in the keyed registry: every InstantiateAsync call is its own operation
+            // with its own refcount [Addressables 1.17], so "one handle per entry" does not apply to it.
             var handle = Addressables.InstantiateAsync(id.Key, parent,
                                                        instantiateInWorldSpace: false, trackHandle: true);
             try
@@ -225,22 +278,44 @@ namespace Game.Assets
 
         // ---------------------------------------------------------------- preload / download
 
-        public async UniTask PreloadAsync(IReadOnlyList<AssetId> ids, IProgress<float> progress,
-                                          CancellationToken ct)
+        public async UniTask PreloadAsync<T>(IReadOnlyList<AssetId<T>> ids, IProgress<float> progress,
+                                             CancellationToken ct) where T : UnityEngine.Object
         {
             ThrowIfDisposed();
-            for (var i = 0; i < ids.Count; i++)
+            var taken = 0;   // claims THIS call holds: ids[0 .. taken). A failed LoadAsync unwinds its own.
+            try
             {
-                // TODO(verify): whether LoadAssetAsync<UnityEngine.Object> resolves every address whose
-                // declared type is a subclass — the type argument participates in location matching.
-                // Check with Addressables.LoadResourceLocationsAsync(key, typeof(UnityEngine.Object))
-                // returning a non-empty list, or preload through typed AssetId<T> overloads instead.
-                await LoadAsync(new AssetId<UnityEngine.Object>(ids[i].Key), ct);
-                progress?.Report((i + 1f) / ids.Count);
+                for (var i = 0; i < ids.Count; i++)
+                {
+                    // Typed on purpose — never LoadAssetAsync<UnityEngine.Object>. The type argument
+                    // participates in location matching and decides WHICH object of a multi-object asset
+                    // comes back: for a sprite address, <UnityEngine.Object> yields the main asset, a
+                    // Texture2D, and a later LoadAsync<Sprite> would find nothing it can use. Going through
+                    // the typed LoadAsync<T> warms exactly the (address, T) entry the consumer will ask for.
+                    await LoadAsync(ids[i], ct);
+                    taken++;
+                    if (progress == null) continue;
+                    // A sink is user code: a throw from it must not be mistaken for a failed load and
+                    // unwind a preload that is going fine.
+                    try { progress.Report((i + 1f) / ids.Count); }
+                    catch (Exception ex) { Debug.LogException(ex); }
+                }
             }
-            // Sequential on purpose; every claim taken here is owed one Release. Bounded concurrency, and
-            // why breadth beyond Max Concurrent Web Requests ("set this value between 2 and 4") buys
-            // queueing rather than throughput, is in ../references/async-patterns.md §2.
+            catch
+            {
+                // ALL OR NOTHING. The caller gets an exception, not a count, so it cannot know which claims
+                // to give back: drop the ones this call took, then rethrow. Each release is contained —
+                // nothing in the unwind may replace the exception that is already on its way out.
+                for (var j = 0; j < taken; j++)
+                {
+                    try { Release(ids[j]); }
+                    catch (Exception ex) { Debug.LogException(ex); }
+                }
+                throw;
+            }
+            // Sequential on purpose; on success every claim taken here is owed one Release. Bounded
+            // concurrency, and why breadth beyond Max Concurrent Web Requests ("set this value between 2
+            // and 4") buys queueing rather than throughput, is in ../references/async-patterns.md §2.
         }
 
         public async UniTask<long> GetDownloadSizeAsync(IReadOnlyList<AssetId> ids, CancellationToken ct)
@@ -292,15 +367,24 @@ namespace Game.Assets
 
         // ---------------------------------------------------------------- release
 
-        public void Release(AssetId id)
+        public void Release<T>(AssetId<T> id) where T : UnityEngine.Object
         {
-            // Unknown key: ignored on purpose. Over-releasing must never reach Addressables' counter.
-            if (_entries.TryGetValue(id.Key, out var entry)) ReleaseClaim(entry);
+            // Unknown entry — wrong address, or the right address under another T: ignored on purpose.
+            // Over-releasing must never reach Addressables' counter. That is ALL this protects; see
+            // ReleaseClaim for what it does not.
+            if (_entries.TryGetValue(new EntryKey(id.Key, typeof(T)), out var entry)) ReleaseClaim(entry);
         }
 
         void ReleaseClaim(Entry entry)
         {
-            if (entry.Claims == 0) return;   // already unwound (a fault releases the entry once, for all)
+            // This guard protects the ADDRESSABLES count, not other consumers' claims. It keeps Claims
+            // from going below zero (a fault releases the entry once, for all), so a surplus call can
+            // never turn into a second Addressables.Release. It cannot know WHOSE claim it is dropping:
+            // claims are per entry, not per consumer, so consumer A releasing twice while B still holds a
+            // claim takes B's, and the next Trim() unloads an asset B is using. The only
+            // per-consumer-idempotent path is a lease (AssetLease.Dispose guards its own single call) —
+            // which is why LoadAsync + Release belongs only where an IDisposable cannot be held.
+            if (entry.Claims == 0) return;
             entry.Claims--;
             // Zero claims does NOT unload: refcount-zero eviction with no hysteresis is the documented
             // churn case. Trim() unloads, at a boundary the owner chooses.
@@ -365,7 +449,8 @@ namespace Game.Assets
 
         public struct EntryInfo
         {
-            public string Key;
+            public string Key;                  // the address
+            public Type Type;                   // the type it was requested as: with Key, the entry identity
             public int Claims;                  // GAME refcount, not Addressables'
             public bool InFlight;
             public bool HandleValid;
@@ -395,7 +480,8 @@ namespace Game.Assets
                 var valid = e.Handle.IsValid();
                 into.Add(new EntryInfo
                 {
-                    Key = e.Key,
+                    Key = e.Key.Address,
+                    Type = e.Key.Type,
                     Claims = e.Claims,
                     InFlight = e.Pending != null,
                     HandleValid = valid,
