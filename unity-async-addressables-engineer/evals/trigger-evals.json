@@ -1,0 +1,90 @@
+[
+  {
+    "query": "our loading screen takes 14s on a Galaxy A12 — it's all Addressables.LoadAssetAsync calls chained with await in a UniTask method, where do I even start?",
+    "should_trigger": true
+  },
+  {
+    "query": "review AssetManager.cs pls, it wraps addressables with a Dictionary<string, AsyncOperationHandle> and we get 'Attempting to use an invalid operation handle' every few sessions",
+    "should_trigger": true
+  },
+  {
+    "query": "does cancelling the token on handle.WithCancellation(ct) actually stop the bundle download?",
+    "should_trigger": true
+  },
+  {
+    "query": "thiết kế giúp mình service load asset dùng UniTask + Addressables, có preload theo scene và release khi đổi màn",
+    "should_trigger": true
+  },
+  {
+    "query": "memory profiler shows textures still loaded after we close the shop UI, we call Addressables.ReleaseInstance on the prefab but the bundle stays",
+    "should_trigger": true
+  },
+  {
+    "query": "should I use UniTask.WhenAll for 300 LoadAssetAsync calls or is that going to blow up memory",
+    "should_trigger": true
+  },
+  {
+    "query": "async void Start() { var go = await Addressables.InstantiateAsync(key); } — anything wrong with this?",
+    "should_trigger": true
+  },
+  {
+    "query": "we need to ship a remote content update without a new store build, how do CheckForCatalogUpdates / UpdateCatalogs fit into our boot flow and what breaks if assets are already loaded",
+    "should_trigger": true
+  },
+  {
+    "query": "how should we split addressable groups — one bundle per character or pack by label? worried about duplicate dependencies and download size",
+    "should_trigger": true
+  },
+  {
+    "query": "after upgrading to Addressables 4 some of our awaits throw AsyncOperationHandleException, we used to await handles through UniTask",
+    "should_trigger": true
+  },
+  {
+    "query": "progress bar jumps from 0 to 90% instantly when downloading remote bundles, using handle.PercentComplete",
+    "should_trigger": true
+  },
+  {
+    "query": "is it okay to call WaitForCompletion inside an async UniTask method to make the first load synchronous?",
+    "should_trigger": true
+  },
+  {
+    "query": "how do I make a UniTask delay that ignores Time.timeScale for a pause menu countdown",
+    "should_trigger": false
+  },
+  {
+    "query": "write a ScriptableObject inventory system with stackable items",
+    "should_trigger": false
+  },
+  {
+    "query": "my async Task in a .NET web API deadlocks when I call .Result, why",
+    "should_trigger": false
+  },
+  {
+    "query": "set up a URP renderer feature for outline post-processing",
+    "should_trigger": false
+  },
+  {
+    "query": "convert this coroutine-based enemy patrol to UniTask",
+    "should_trigger": false
+  },
+  {
+    "query": "our Resources.Load calls are slow, should we switch to something else? just want a quick overview of the options Unity has",
+    "should_trigger": false
+  },
+  {
+    "query": "what's the difference between LZ4 and LZMA in Unity build settings for the player build",
+    "should_trigger": false
+  },
+  {
+    "query": "write an editor window that lists all prefabs missing a collider",
+    "should_trigger": false
+  },
+  {
+    "query": "explain CancellationTokenSource.CreateLinkedTokenSource in plain C#",
+    "should_trigger": false
+  },
+  {
+    "query": "fix the NullReferenceException in PlayerController.Update",
+    "should_trigger": false
+  }
+]

@@ -40,8 +40,11 @@ unity-async-addressables-engineer/
 │   ├── content-update.md        content state file, update restrictions, patch-size engineering, CI
 │   ├── profiling.md             tools, markers, memory model, symptom playbook
 │   ├── review-checklist.md      intake + per-domain checklists, severity, output template
-│   └── pitfalls.md              symptom-driven anti-pattern catalog
-└── templates/               C# reference implementations to adapt (see templates/README.md)
+│   └── pitfalls.md              symptom-driven anti-pattern catalog (entries AS/CN/OW/IN/CC/PK/RM/VF + number)
+├── templates/               C# reference implementations to adapt (see templates/README.md)
+└── evals/                   test prompts + fixtures for checking the skill (never loaded at runtime)
+tools/
+└── compile_templates.py     type-checks templates/ outside the Editor against a given Addressables + UniTask
 ```
 
 ## How it is grounded

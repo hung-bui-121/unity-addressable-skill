@@ -1,0 +1,196 @@
+{
+  "skill_name": "unity-async-addressables-engineer",
+  "evals": [
+    {
+      "id": 1,
+      "name": "cancel-does-not-stop-download",
+      "class": "A",
+      "prompt": "Quick question: if I pass a CancellationToken to handle.WithCancellation(ct) on an Addressables.DownloadDependenciesAsync call and then cancel it, does the download actually stop? We're on UniTask 2.5.10, Addressables 1.21.",
+      "expected_output": "A short direct answer: no. Cancelling stops the await only; the operation and its HTTP transfer run to completion, and the handle still has to be released by exactly one owner.",
+      "files": [],
+      "expectations": [
+        "States plainly that the download / underlying operation is NOT stopped by cancelling the token",
+        "Says that someone must still release the handle after a cancelled await, and names who (an owner/finally or autoReleaseWhenCanceled) rather than leaving it implicit",
+        "Scopes the claim to the versions given (or says it holds for every Addressables version) instead of saying 'latest'",
+        "Answers directly in roughly a screen or less: no multi-section review template, no severity table, no unrequested architecture proposal",
+        "Does not claim that cancelling saves bandwidth or aborts the UnityWebRequest"
+      ]
+    },
+    {
+      "id": 2,
+      "name": "release-while-loading",
+      "class": "A",
+      "prompt": "Is it legal to call Addressables.Release(handle) while the handle is still loading, or do I have to wait for it to finish first?",
+      "expected_output": "Yes, it is legal: the operation holds a self-reference until it completes, then frees itself. The caller's handle is invalid afterwards and must not be read.",
+      "files": [],
+      "expectations": [
+        "Says releasing an in-flight handle is legal / supported",
+        "Explains that the operation keeps running to completion and is cleaned up when it finishes (self-reference or equivalent wording)",
+        "Warns that the released handle is invalid afterwards (reading Result / Status / awaiting it is an error)",
+        "Is a direct answer, not a full code review or design document"
+      ]
+    },
+    {
+      "id": 3,
+      "name": "await-handle-on-addressables-4",
+      "class": "A",
+      "prompt": "We just moved to Unity 6 with Addressables 4.1 and still use UniTask 2.5.11. Does a plain `await handle;` on an AsyncOperationHandle<T> still go through UniTask like before?",
+      "expected_output": "No. From Addressables 4.0 the handle has its own instance GetAwaiter(), which wins over UniTask's extension method, so `await handle` uses Unity's Awaitable. Call handle.ToUniTask() explicitly to stay on UniTask.",
+      "files": [],
+      "expectations": [
+        "States that on Addressables 4.0+ a bare `await handle` no longer binds to UniTask's awaiter (it binds to the handle's own GetAwaiter / UnityEngine.Awaitable)",
+        "Tells the user to call .ToUniTask() (or WithCancellation) explicitly when they want UniTask semantics",
+        "Mentions at least one behavioural difference that matters, e.g. failure throws AsyncOperationHandleException, or ToAwaitable(ct) releases the handle on cancellation / assumes sole ownership",
+        "Scopes the statement to 4.0+ and does not claim it for 1.x-3.x"
+      ]
+    },
+    {
+      "id": 4,
+      "name": "download-size-zero-vietnamese",
+      "class": "A",
+      "prompt": "GetDownloadSizeAsync trả về 0 thì mình bỏ qua luôn bước load asset được không? Project dùng Addressables 2.3, build Android.",
+      "expected_output": "Trả lời bằng tiếng Việt: không. 0 chỉ có nghĩa là bundle đã nằm trong cache trên đĩa; vẫn phải load bundle/asset vào bộ nhớ. Chỉ bỏ qua được bước download.",
+      "files": [],
+      "expectations": [
+        "Answers in Vietnamese",
+        "Says 0 means the content is already cached on disk (nothing to download), not that it is loaded in memory",
+        "Says the load (LoadAssetAsync / preload) stage must still run; only the download stage can be skipped",
+        "Reminds that the size handle must be released (GetDownloadSizeAsync has no auto-release)",
+        "Is a short direct answer, not a full review"
+      ]
+    },
+    {
+      "id": 5,
+      "name": "design-asset-service",
+      "class": "B",
+      "prompt": "Design our asset loading layer. Mobile game (Android + iOS), Unity 2022.3, Addressables 1.21.21, UniTask 2.5.10. About 300 character prefabs and 1,200 UI icons, most of it remote. Screens open and close quickly, and the same icon is often requested by several widgets at once. I want one API the gameplay team uses and I never want to debug a leaked bundle again.",
+      "expected_output": "A design, not a code review: an ownership model (scope/lease/registry) with one owner per handle, in-flight de-duplication keyed on the handle, an explicit cancellation shape, version-scoped claims, and a measurement plan instead of invented numbers.",
+      "files": [],
+      "expectations": [
+        "Defines who owns each handle and when it is released (scope, lease, registry or equivalent) rather than returning raw assets with no release path",
+        "Assigns ownership before the first await (the handle is registered/tracked before awaiting)",
+        "Handles several concurrent requesters of the same key without caching a bare UniTask<T> (uses the handle, a UniTaskCompletionSource, or equivalent)",
+        "States that cancellation stops the waiter and not the load, and says what the cancel path releases",
+        "Does not emit handle.ToUniTask(cancellationToken: ct) / WithCancellation(ct) as the recommended await for this UniTask version without flagging the pooled-awaiter cross-talk hazard (issue #649)",
+        "Scopes version-dependent statements to the versions given (e.g. does not recommend ToAwaitable or public ReferenceCount, which need Addressables 4.0+)",
+        "Gives no unmeasured performance numbers as fact; names what to measure (peak memory, load time on device) instead",
+        "States explicit trade-offs or costs for the chosen design instead of presenting it as free"
+      ]
+    },
+    {
+      "id": 6,
+      "name": "design-boot-patch-pipeline",
+      "class": "B",
+      "prompt": "I need a boot flow with a loading bar and a Cancel button: check for a content update, download what's missing, then preload the lobby. Unity 6, Addressables 2.3.16, UniTask 2.5.10, remote content on a CDN. What should the stages be and how do I wire progress and cancellation?",
+      "expected_output": "A staged pipeline (initialize, catalog check/update, size + consent gate, download, load, instantiate/warm-up) with per-stage progress sources, an honest statement of what Cancel can and cannot do, and the zero-bytes path still loading.",
+      "files": [],
+      "expectations": [
+        "Separates download from load (and instantiate/warm-up) as distinct stages with distinct progress sources",
+        "Includes a download-size check before downloading, and treats size 0 as 'skip the download', not 'skip the load'",
+        "Says that an UpdateCatalogs that has started cannot be cancelled/skipped, or that catalog update must happen before content is loaded",
+        "Says the Cancel button cannot abort a transfer that is in flight (it stops waiting; bytes keep arriving), and designs the UI state accordingly",
+        "Uses byte-based download progress (GetDownloadStatus) rather than PercentComplete for the download stage",
+        "Names an owner and a release for each handle created (size, download, catalog handles)",
+        "Does not wrap an awaited stage in a ProfilerMarker, and does not recommend UniTask.Timeout around the load as the timeout mechanism"
+      ]
+    },
+    {
+      "id": 7,
+      "name": "whenall-vs-sequential",
+      "class": "B",
+      "prompt": "We load ~200 item icons when the inventory opens. A teammate says to just UniTask.WhenAll them all, another says load them one by one. Which is right? Addressables 1.21, local groups (shipped in the APK), UniTask 2.5.10.",
+      "expected_output": "Neither as stated: asks which limiter binds, notes MaxConcurrentWebRequests does not apply to local bundles, recommends bounded concurrency with handles owned before awaiting, and names the measurement that decides the degree.",
+      "files": [],
+      "expectations": [
+        "Does not declare WhenAll or sequential the winner without qualification",
+        "Recommends bounded concurrency (a fixed degree of parallelism) or justifies sequential by a named constraint such as peak memory or shared bundles",
+        "Notes that MaxConcurrentWebRequests does not limit local bundle loads",
+        "Explains that WhenAll is fail-fast and abandons siblings, so each handle must be owned/registered before awaiting",
+        "Names a concrete measurement that would settle the degree (e.g. peak memory, time to first usable frame, Reads in Flight, integration time) on device rather than in the Editor",
+        "Asks about or reasons from how the icons are packed (same bundle / atlas vs many bundles)"
+      ]
+    },
+    {
+      "id": 8,
+      "name": "review-icon-loader",
+      "class": "C",
+      "prompt": "Can you review this component? It works in the editor but QA says memory keeps growing when they scroll the shop. Unity 2022.3, Addressables 1.21.21, UniTask 2.5.10.",
+      "expected_output": "Severity-ordered findings: the handle is never retained, so nothing can release it; cancellation leaks; async void; the destroy token does not cover enable/disable cycles; Release(sprite) in OnDestroy is unbalanced. Plus a corrected version that owns the handle before awaiting.",
+      "files": [
+        "evals/files/IconLoader.cs"
+      ],
+      "expectations": [
+        "Identifies that the handle is never stored, so the load has no release owner (leak per enable / per SetKey)",
+        "Identifies that a cancelled await leaves the operation running and the reference held (cancel-path leak)",
+        "Flags `async void OnEnable` (exceptions bypass UniTask's handler / cannot be awaited) and the re-entrant OnEnable() call from SetKey",
+        "Notes that destroyCancellationToken does not cancel on disable, so enable/disable cycles stack loads",
+        "Flags the release in OnDestroy as wrong or unbalanced (one Release(sprite) for N loads, or releasing by asset instead of by retained handle)",
+        "Notes the stale-continuation hazard: a late load can overwrite image.sprite after the key changed or the object was disabled",
+        "Findings are ordered by severity with the leak/ownership findings first",
+        "Provides corrected code in which the handle is named and given an owner before the first await and is released exactly once per load",
+        "Corrected code does not pass the token to the handle await (ToUniTask(cancellationToken)/WithCancellation) without mentioning the UniTask <= 2.5.11 pooled-awaiter hazard"
+      ]
+    },
+    {
+      "id": 9,
+      "name": "review-asset-cache",
+      "class": "C",
+      "prompt": "Here's our asset cache. Sometimes a second caller gets an exception or the wrong object, and after a failed load the key never works again until restart. Addressables 2.3.16, UniTask 2.5.10. What's wrong?",
+      "expected_output": "Findings: a UniTask is cached and awaited more than once (single-consume); the handle is discarded so Unload cannot release correctly; AttachExternalCancellation/Timeout around a load that owns nothing leaks; catch (Exception) swallows cancellation and returns null; faults are cached forever; type erased to Object under an address-only key; unbounded WhenAll.",
+      "files": [
+        "evals/files/AssetCache.cs"
+      ],
+      "expectations": [
+        "Identifies that a UniTask<T> stored in a dictionary is awaited more than once, which is invalid (single-consume) and explains the intermittent exception / wrong result",
+        "Identifies that a failed load stays cached forever (the faulted task is never evicted), matching the 'never works again' symptom",
+        "Identifies that the AsyncOperationHandle is never retained, so nothing can release it correctly",
+        "Flags Unload's task.GetAwaiter().GetResult() (re-consuming the task / blocking / releasing by asset)",
+        "Flags AttachExternalCancellation and/or .Timeout() around a load whose handle has no owner: the load keeps running and its reference is orphaned",
+        "Flags catch (Exception) for swallowing OperationCanceledException and returning null",
+        "Flags keying by address only while erasing T (the same key requested as two types collides) OR the unbounded WhenAll in PreloadAsync",
+        "Findings carry severities and are ordered most severe first",
+        "Proposes a replacement that caches the handle (with an in-flight completion source or equivalent) and evicts on failure"
+      ]
+    },
+    {
+      "id": 10,
+      "name": "review-patch-flow",
+      "class": "C",
+      "prompt": "Please review our patch flow before we ship the first remote content update. Unity 6, Addressables 2.3.16, UniTask 2.5.10, Android + iOS.",
+      "expected_output": "Findings: CheckForCatalogUpdates auto-releases so reading Result is a use-after-release; content is instantiated before the catalog update; UpdateCatalogs awaited with a cancellable token; size == 0 skips loading; no consent/storage gate; Timeout cannot stop the transfer and the retry recurses; autoRelease + PercentComplete read after release; Cancel does not save data; instance never released on the error path.",
+      "files": [
+        "evals/files/PatchFlow.cs"
+      ],
+      "expectations": [
+        "Flags reading check.Result after CheckForCatalogUpdates() with the default autoReleaseHandle (handle already released)",
+        "Flags loading/instantiating content before the catalog update, or says UpdateCatalogs must run before content is loaded",
+        "Flags awaiting UpdateCatalogs with a cancellable token: abandoning the await does not abort the catalog swap",
+        "Flags `if (size == 0) return;` — zero bytes to download does not mean the content is loaded",
+        "Flags the missing release of the GetDownloadSizeAsync handle",
+        "Flags .Timeout(): it does not stop the download, and the recursive retry starts a second transfer while the first continues",
+        "Flags reading download.PercentComplete after an auto-released DownloadDependenciesAsync (invalid handle) and/or PercentComplete not being byte progress",
+        "Corrects the comment on OnCancelClicked: cancelling does not stop the download or save mobile data",
+        "Flags the lobby background instance: created with InstantiateAsync but destroyed with Destroy (not ReleaseInstance), and leaked on every early return / exception",
+        "Notes the absence of a size/consent (or storage/connectivity) gate before a mobile-data download",
+        "Findings are severity-ordered and each names a fix"
+      ]
+    },
+    {
+      "id": 11,
+      "name": "symptom-wrong-icon",
+      "class": "C",
+      "prompt": "No code I can share yet, but here's the symptom: when players flick between inventory tabs quickly, an item sometimes shows another item's icon, and very rarely an icon never appears. It never happens when navigating slowly. UniTask 2.5.9, Addressables 1.21.21. Each cell does `var s = await Addressables.LoadAssetAsync<Sprite>(key).WithCancellation(cellCts.Token); image.sprite = s;` and we cancel cellCts when the cell is recycled. Any idea?",
+      "expected_output": "Ranked hypotheses with how to confirm each: (1) the UniTask pooled Addressables awaiter cross-talk after a cancelled await (issue #649), which fits 'cancel then same-type load while the first is in flight'; (2) a stale continuation writing to a recycled cell. Plus the leak that this code also has, a fix shape, and an honest statement that #649 is a source-read mechanism plus a community report.",
+      "files": [],
+      "expectations": [
+        "Names the UniTask pooled Addressables awaiter cross-talk after a cancelled await (issue #649 or an accurate description of it) as a candidate cause",
+        "Explains why the fast-navigation pattern triggers it (cancel, then another await of the same type while the first operation is still in flight)",
+        "Offers at least one alternative hypothesis (e.g. a stale continuation assigning to a recycled cell) instead of asserting a single cause as certain",
+        "Gives a concrete way to confirm or falsify each hypothesis (a repro, a result-identity check, or a specific code inspection)",
+        "Points out that the same line also leaks: the handle is never retained or released, and cancellation does not stop the load",
+        "Recommends a fix shape that does not cancel the handle await (own the handle, await it uncancelled, then check the token), or cancelImmediately / patching the vendored file, with its cost",
+        "Is honest about evidence level: describes #649 as closed-not-planned / unfixed / community-reported rather than as a Cysharp-confirmed, fixed bug"
+      ]
+    }
+  ]
+}
