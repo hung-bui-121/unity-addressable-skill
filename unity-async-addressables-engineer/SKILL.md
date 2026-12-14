@@ -44,7 +44,13 @@ If you cannot read these (chat only, pasted snippet), say which parts of your an
 
 ## Step 1 — Route the question
 
-These reference files are large. Open the named section via its anchor; do not read a whole file to answer one question.
+These reference files are large (40–80 KB each, about 730 KB in total) — reading one whole costs more context than most questions deserve, and reading several crowds out the code you are reviewing. Read by section:
+
+1. List the headings with their line numbers: search the file for `^## |^### ` (every file also opens with a Contents list).
+2. Read only the span from the section you need to the next heading of the same level, using a line offset and limit. Lines are long — a 40-line table section is already several KB.
+3. For [pitfalls.md](references/pitfalls.md), read the symptom index (the first ~40 lines), then jump to individual entries by ID: search `^### CN4`, and read that entry alone (each is 6–15 lines).
+
+`§N` in the tables below and in cross-references means the heading numbered `N` in that file. Markdown anchors do not help a file-reading tool; the heading search does.
 
 | Situation | Read | Deliverable |
 |---|---|---|

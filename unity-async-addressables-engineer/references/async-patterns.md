@@ -18,7 +18,7 @@
 7. [Composition anti-pattern quick table](#7-composition-anti-pattern-quick-table)
 8. [Review questions and detection recipes](#8-review-questions-and-detection-recipes)
 
-Three invariants used throughout, each grounded in the notes cited in the sections below:
+Three invariants used throughout, each sourced in the sections below:
 
 - **A1.** Addressables has no cancel API in any shipped version. Verified at member level against the
   published API pages for `AsyncOperationHandle<T>` at **@1.21, @2.11, @3.1 and @4.0** — no `Cancel`, no

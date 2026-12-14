@@ -654,8 +654,6 @@ each layout in that folder — "Keep both files together, unrenamed, to use them
   > Unverified: check the importer settings in the project rather than asserting a default.
 - **Mipmap streaming exclusions** (which renderers/texture types are unsupported). > Unverified: read the
   mipmap-streaming sub-pages for the project's Editor version; do not list exclusions from memory.
-- ~~`AsyncReadManagerMetrics` namespace~~ — **resolved**: `Unity.IO.LowLevel.Unsafe`, per the ScriptReference page,
-  which also states the class "is only available in development builds and the Editor".
 - **The artificial-duration wording for `GC.Alloc` samples** (§4.2). > Unverified against any Unity manual page;
   read as a blog-sourced claim. The citable statement is only that Timeline `GC.Alloc` samples "represent the size
   of the allocation".

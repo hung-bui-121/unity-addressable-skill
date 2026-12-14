@@ -69,7 +69,7 @@ definitions and the active profile id live in `Assets/AddressableAssetsData/Addr
 | `Local.BuildPath` | `[UnityEngine.AddressableAssets.Addressables.BuildPath]/[BuildTarget]` | Build-time `[]`, resolves under `Library/`. The **only** local build path Addressables copies to StreamingAssets during a Player build |
 | `Local.LoadPath` | `{UnityEngine.AddressableAssets.Addressables.RuntimePath}/[BuildTarget]` | Runtime `{}`; `RuntimePath` resolves to StreamingAssets in a player |
 | `Remote.BuildPath` | `ServerData/[BuildTarget]` | "arbitrarily named `ServerData` folder under your Project directory" — a staging dir; nothing uploads it for you |
-| `Remote.LoadPath` | docs [1.19–2.7]: `http://localhost/` + `[BuildTarget]`; mirror 4.0.1: `undefinedEntryValue` | The localhost default is the classic "works in the office, dead everywhere else" bug |
+| `Remote.LoadPath` | docs [1.19–2.7]: `http://localhost/` + `[BuildTarget]`; source: `"http://localhost/[BuildTarget]"` at 1.21.21, `undefinedEntryValue` (`"<undefined>"`) at 2.11.2, 4.0.1 (mirror) and 5.0.0 | The localhost default is the classic "works in the office, dead everywhere else" bug |
 
 Defaults verified in `Editor/Settings/AddressableAssetSettings.cs` (`kLocalBuildPathValue`, `kLocalLoadPathValue`,
 `kRemoteBuildPathValue`, `kRemoteLoadPathValue`) on the **unofficial needle-mirror at 4.0.1**; prose from the 2.7 page.
@@ -287,9 +287,12 @@ generic type arguments and failed to resolve across .NET runtimes; "remote catal
 slash". Stance: 2.0.x + binary + Android ARMv7 is known-bad ground; differing build/runtime .NET runtimes want 4.0.0+
 or JSON.
 
-> Unverified: the remote **binary** catalog's filename/extension. Docs still describe
-> `catalog_{timestamp or player version}.json`; the 2.7.2 entry only implies a non-`.json` artifact. Do **not** assert
-> `catalog_<ver>.bin` — build with `EnableJsonCatalog = false` and list `ServerData/<Platform>/`.
+The binary catalog's extension is **`.bin`**, with the hash beside it as `.hash`: `ContentCatalogProvider` derives one from
+the other by replacing `.bin` ↔ `.hash` (package source 2.11.2), and at 5.0.0 `BinaryCatalogProvider.CatalogExtension`
+returns `".bin"`. The docs still describe `catalog_{timestamp or player version}.json`.
+
+> Unverified: the full remote *filename* for a given project (prefix, timestamp vs player version). Build with the
+> binary format and list `ServerData/<Platform>/` rather than constructing the name.
 
 ---
 
@@ -583,8 +586,8 @@ itself was added at [1.14.2] - 2020-08-11, and `m_maxConcurrentWebRequests = 500
 1.18.19 and 1.19.19 ([bundle-packing.md](bundle-packing.md) §7). `ResourceManager.WebRequestOverride` is the 1.19.4
 addition — do not conflate the two. Read the settings-asset value together with the
 resolved version — the default only tells you what a *fresh* settings asset holds, not what this project's asset holds.
-> Unverified: the "clamped from 1 to 1024" range. Not on the settings-reference page — confirm in
-`Library/PackageCache/com.unity.addressables@<ver>/Runtime/ResourceManager/` before quoting a bound.
+The 1–1024 clamp is not on the settings-reference page but is in the setting itself: `Editor/Settings/AddressableAssetSettings.cs`
+sets `m_maxConcurrentWebRequests = Mathf.Clamp(value, 1, 1024)` (package source 1.21.21, 2.11.2, 5.0.0).
 
 | Direction | Right when | Costs | Measurement |
 |---|---|---|---|
@@ -700,15 +703,15 @@ published `.hash` against the previous release's.
 ## 10. Unverified in this file
 
 Not established by the sources behind this file. Do not assert; verify as noted. The `> Unverified:` notes inline in
-§§2–6 (remote binary catalog filename, CI settings accessor, `spaceFree` vs device free
+§§2–6 (remote binary catalog full filename, CI settings accessor, `spaceFree` vs device free
 space, console write-location cert rules, `WebRequestOverride` auth, CCD private-bucket tokens, store policy) apply
 equally and are not repeated here.
 
 1. **Where the remote catalog and its hash are cached on device** — only community evidence (`Application.persistentDataPath/com.unity.addressables/`); the 4.x mirror's `CachedFileProvider.cs` uses `"{Application.temporaryCachePath}/{providerData.LocalCachePath}"` with `File.Exists`-only validation, but that provider is not confirmed to serve remote catalogs. Log paths on device.
 2. **Whether the Addressables `Application.dataPath` cache sentence is an error or shorthand** — report it as a discrepancy against the Manual's `Application.temporaryCachePath`, not as behavior.
-3. **`Remote.LoadPath` default in 2.8/2.9** — localhost through the 2.7 docs, `undefinedEntryValue` at the 4.0.1 mirror; transition version unknown. Likewise the **exact version that introduced binary catalogs**: "present by 2.0.3" is safe, "2.0.0" is not.
+3. **Where in 2.x the `Remote.LoadPath` default changed** — localhost in the 2.7 docs and in 1.21.21 source, `undefinedEntryValue` in 2.11.2 source and later; the exact 2.x version of the switch is unknown, so read `kRemoteLoadPathValue` in the installed package. Likewise the **exact version that introduced binary catalogs**: "present by 2.0.3" is safe, "2.0.0" is not.
 4. **`Caching.ClearCache()` isolation** when multiple caches are registered via `AddCache`. Partially answered by the two ScriptReference summaries: static `Caching.ClearCache` "Removes all AssetBundle content that has been cached by the current application", while instance `Cache.ClearCache` "Removes all cached content in the cache that has been cached by the current application" — i.e. the instance form is cache-scoped and the static form app-scoped ([Caching](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Caching.html), [Cache](https://docs.unity3d.com/6000.0/Documentation/ScriptReference/Cache.html)). > Unverified: whether the static form spans *every* registered cache or only the default one — log `Caching.GetAllCachePaths()` and `spaceOccupied` per cache around the call.
-   **`CleanBundleCache` in the Editor is documented — no longer an open item.** ([2.5 API](https://docs.unity3d.com/Packages/com.unity.addressables@2.5/api/UnityEngine.AddressableAssets.Addressables.CleanBundleCache.html)) "In the Editor, calling CleanBundleCache when not using the 'Use Existing Build (requires built groups)' will clear all bundles. No bundles are used by 'Use Asset Database (fastest)' or 'Simulate Groups (advanced)' catalogs." So an Editor smoke test of your patch hygiene under *Use Asset Database* or *Simulate Groups* wipes the cache wholesale and tells you nothing about device behavior — run cache tests under **Use Existing Build**, or on device. Scope: *Simulate Groups (advanced)* is **Addressables 1.x only** ([addressables-runtime.md](addressables-runtime.md) §8 owns this — absent from `Editor/Build/DataBuilders` at mirror 2.3.16 / 2.7.6 / 3.1.0 / 4.0.x, and the @2.7 Groups-window page lists only two modes); the @2.5 API page quoted here still naming the mode is exactly why the scope has to be stated rather than inferred from the page.
+   **`CleanBundleCache` in the Editor is documented.** ([2.5 API](https://docs.unity3d.com/Packages/com.unity.addressables@2.5/api/UnityEngine.AddressableAssets.Addressables.CleanBundleCache.html)) "In the Editor, calling CleanBundleCache when not using the 'Use Existing Build (requires built groups)' will clear all bundles. No bundles are used by 'Use Asset Database (fastest)' or 'Simulate Groups (advanced)' catalogs." So an Editor smoke test of your patch hygiene under *Use Asset Database* or *Simulate Groups* wipes the cache wholesale and tells you nothing about device behavior — run cache tests under **Use Existing Build**, or on device. Scope: *Simulate Groups (advanced)* is **Addressables 1.x only** ([addressables-runtime.md](addressables-runtime.md) §8 owns this — absent from `Editor/Build/DataBuilders` at mirror 2.3.16 / 2.7.6 / 3.1.0 / 4.0.x, and the @2.7 Groups-window page lists only two modes); the @2.5 API page quoted here still naming the mode is exactly why the scope has to be stated rather than inferred from the page.
 5. **CDN `Cache-Control` recommendations** — Unity publishes none for Addressables content; §5.1 is a standard-HTTP inference from Unity's own facts.
 6. **Runtime mutability of `MaxConcurrentWebRequests`** — documented only as a build-time `AddressableAssetSettings` value ([addressables-runtime.md](addressables-runtime.md) §6).
 7. **Addressables 4.x "content directories" and remote content** — docs state it has no remote distribution mechanism; a 4.0+ project needing remote content uses the AssetBundles build system. Do not speculate further.
