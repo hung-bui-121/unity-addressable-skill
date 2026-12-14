@@ -373,7 +373,10 @@ public static async UniTask<Dictionary<string, long>> MeasurePatchAsync(
                                               autoReleaseHandle: true).ToUniTask();   // NOT cancellable: once
                                                 // started the swap completes whether or not anyone awaits it
     }
-    finally { if (check.IsValid()) Addressables.Release(check); }               // we asked for no autoRelease
+    // Release only a check that has LANDED. Addressables keeps the check in a field and releases the
+    // previous one itself when the next check starts — releasing an abandoned one here as well would
+    // destroy it while it is still running (pitfalls.md OW12).
+    finally { if (check.IsValid() && check.IsDone) Addressables.Release(check); }
 
     var bytes = new Dictionary<string, long>(cohortLabels.Count);
     foreach (string label in cohortLabels)

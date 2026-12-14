@@ -6,7 +6,7 @@
 > project's pins first ([sources.md](sources.md) §3). Review checklists and the write-up shape: [review-checklist.md](review-checklist.md).
 
 **Contents** · [Symptom index](#symptom-index) · [Async and exceptions AS1–AS9](#async-and-exceptions) · [Cancellation CN1–CN8](#cancellation) ·
-[Ownership and release OW1–OW11](#ownership-and-release) · [Instantiate and pooling IN1–IN5](#instantiate-and-pooling) ·
+[Ownership and release OW1–OW12](#ownership-and-release) · [Instantiate and pooling IN1–IN5](#instantiate-and-pooling) ·
 [Concurrency CC1–CC3](#concurrency) · [Packing PK1–PK6](#packing) · [Remote and patch RM1–RM8](#remote-and-patch) ·
 [Testing and verification VF1–VF3](#testing-and-verification)
 
@@ -28,7 +28,7 @@ Three facts every entry leans on, stated once:
 | OOM only on the low-spec device | OW4, PK1, PK3, CC2 |
 | Pink / mesh-less objects after a transition | OW2, OW3, IN4, IN5 |
 | `MissingReferenceException` after an await | AS1, CN3, PK1 |
-| `"Attempting to use an invalid operation handle"` | OW2, CN3, OW11, RM4; right after an upgrade to Addressables 4.x/5.x: AS9 |
+| `"Attempting to use an invalid operation handle"` | OW2, CN3, OW11, RM4; after a boot timeout/retry: OW12; right after an upgrade to Addressables 4.x/5.x: AS9 |
 | Intermittently the *previous* screen's asset appears | CN4, AS3 |
 | Feature silently does nothing; no error visible to QA | AS2, AS5, AS6, OW8 |
 | Hitch on **every** screen open, not just the first | IN5, PK1 |
@@ -169,9 +169,9 @@ return asset;
 
 ### CN4 — Do not pass the token to the handle await on UniTask 2.5.2–2.5.11
 **Smell** `handle.ToUniTask(cancellationToken: ct)` / `WithCancellation(ct)` (the **polled-token** shape) anywhere a cancel can be followed by another load of the same type: list scrolling, spawn/despawn churn, fast UI navigation, timeout-then-retry.
-**Why it is wrong** The pooled `AsyncOperationHandleConfiguredSource<T>` returns to the pool while the abandoned operation still holds its `Completed` subscription; when that operation lands, the stale callback resolves a *later* unrelated await of the same `T` with the older result, or leaves it never resuming (UniTask issue #649, closed *not planned*, unfixed). [present 2.5.2 → 2.5.11 and master; mechanism read from source, end-to-end repro is the reporter's]
+**Why it is wrong** The pooled `AsyncOperationHandleConfiguredSource<T>` returns to the pool while the abandoned operation still holds its `Completed` subscription; when that operation lands, the stale callback resolves a *later* unrelated await of the same `T` with the older result (UniTask issue #649, closed *not planned*, unfixed). [present 2.5.2 → 2.5.11 and master; mechanism read from source, end-to-end repro is the reporter's]
 **Symptom in a build** "Sometimes the prefab/icon from the previous screen appears"; `handle.IsDone == false` immediately after the await returned. Intermittent, load-order dependent.
-**Detect** In dev builds, after every handle await assert `handle.IsDone` and assert the returned asset's identity against the requested key.
+**Detect** `rg -n "WithCancellation\(|ToUniTask\([^)]*cancellationToken" --glob "*.cs"` over `Assets/` **and** vendored plugins — one such site is enough to poison every other await of the same `T`, including token-less ones, because they share one source pool. In dev builds, after every handle await assert `handle.IsDone` and assert the returned asset's identity against the requested key.
 **Fix** Own the handle first, then use **land-then-check** (await uncancelled, re-check the token) — or **owned-preempt** (`.AttachExternalCancellation(ct)`) where the wait must stop now. Shapes, costs and grading: [async-patterns.md](async-patterns.md) §3.2. Patching the vendored UniTask file (unsubscribe on the cancel path) is the alternative; reproduce before recommending a fork.
 **See** [unitask.md](unitask.md) §7 · [sources.md](sources.md) §6
 
@@ -311,6 +311,14 @@ finally { Addressables.Release(probe); }                 // probe handles are ha
 **Detect** `rg -n "\.LoadAssetAsync<|\.ReleaseAsset\(|\.InstantiateAsync\(" --glob "*.cs"` on `AssetReference` fields; any such field on a ScriptableObject shared between consumers.
 **Fix** Pass the reference as a *key*: `Addressables.LoadAssetAsync<T>(reference)` — the source's own XML doc says so: "This cannot be used a second time until the first load is released. If you wish to call load multiple times on an AssetReference, use `Addressables.LoadAssetAsync{TObject}(object)` and pass your AssetReference in as the key." Each consumer then owns its own handle; release instances with `Addressables.ReleaseInstance(go)`.
 **See** [addressables-runtime.md](addressables-runtime.md) §3
+
+### OW12 — Do not release a handle Addressables still shares: `InitializeAsync` and `CheckForCatalogUpdates`
+**Smell** `var h = Addressables.InitializeAsync(autoReleaseHandle: false); try { await … } finally { Addressables.Release(h); }` in code that can run twice (a retry, a second system at boot) or after any other Addressables call; `CheckForCatalogUpdates(autoReleaseHandle: false)` released in a `finally` that also runs when the wait was cancelled or timed out.
+**Why it is wrong** These two calls do not hand out a private reference. (1) Once initialization has started, `InitializeAsync` returns the stored `m_InitializationOperation` as-is while it is valid — **no reference is added**, and the caller cannot tell whether it was first. The first Addressables call of any kind starts initialization by itself, so "I called it first" is rarely provable. A second caller that releases drops a reference it never had. (2) `CheckForCatalogUpdates` stores the check in a field and, when the next check starts, **releases the previous one itself** if that handle is still valid. A check released in flight is still valid (the running operation holds its own reference), so the next check's release is one too many. `[AddressablesImpl.cs, package source 1.21.21 / 2.11.2 / 5.0.0]` Refcount effect traced from source, not reproduced in a player.
+**Symptom in a build** Intermittent, only after a timeout-and-retry at boot or on a slow first launch: `"Attempting to use an invalid operation handle"` from an await that was fine a moment ago; an initialization or catalog check that is destroyed while running and whose awaiters see a default/garbage result.
+**Detect** `rg -n "InitializeAsync\(\s*(autoReleaseHandle:\s*)?false|CheckForCatalogUpdates\(\s*(autoReleaseHandle:\s*)?false" --glob "*.cs"`, then read what releases the handle and whether that path can run after a cancel, a timeout or a second call.
+**Fix** *Initialize:* let Addressables keep its creation reference and take your own — `var init = Addressables.InitializeAsync(autoReleaseHandle: true); Addressables.ResourceManager.Acquire((AsyncOperationHandle)init);` immediately, then release that one reference in your `finally`. Balanced whoever started initialization, and whether the wait completes or is abandoned. If you only need "is it up", `await Addressables.InitializeAsync().ToUniTask()` and release nothing. Retry only a **timed-out** initialize (it is still pending and shared): once the initialization operation has *failed*, Addressables never runs it again in that process — `hasStartedInitialization` is never reset, and the next call returns a completed operation built from whatever locators exist (or throws if there are none) — so treat a failed initialize as permanent until restart. *Catalog check:* release only a landed check — `finally { if (check.IsValid() && check.IsDone) Addressables.Release(check); }`; an abandoned one is released by Addressables when the next check starts. `UpdateCatalogs`, `GetDownloadSizeAsync` and `DownloadDependenciesAsync` return a handle per call; the ordinary "own it, release it once" rule applies to them.
+**See** [addressables-runtime.md](addressables-runtime.md) §3 · [../templates/LoadingPipeline.cs](../templates/LoadingPipeline.cs) (initialize and catalog stages)
 
 ---
 
@@ -474,7 +482,7 @@ await UniTask.WhenAll(tasks);
 
 ### RM2 — Update catalogs only where the live handle set is empty
 **Smell** `UpdateCatalogs()` on app resume, on a timer, or behind a "check for updates" button reachable during gameplay.
-**Why it is wrong** Updating a catalog while content from the related bundles is loaded is documented as conflict-prone ("there might be conflicts between the loaded AssetBundles and the updated versions"), and the update **blocks all other Addressables requests while it runs**. A retained `LoadContentCatalogAsync` handle makes the update return the cached operation instead of a fresh download. [Addressables 2.1 doc]
+**Why it is wrong** Updating a catalog while content from the related bundles is loaded is documented as conflict-prone ("there might be conflicts between the loaded AssetBundles and the updated versions"), and the update is documented to block all other Addressables requests while it runs (the package source does not enforce that — [remote-content.md](remote-content.md) §3.4 — so nothing sequences it for you). A retained `LoadContentCatalogAsync` handle makes the update return the cached operation instead of a fresh download. [Addressables 2.1 doc]
 **Symptom in a build** Mixed-version content, wrong or missing assets after a live update, an update that appears to succeed but serves the old catalog, or a multi-second freeze on a slow CDN.
 **Detect** `rg -n "UpdateCatalogs|CheckForCatalogUpdates|LoadContentCatalogAsync" --glob "*.cs"` and trace *when* each runs relative to scope lifetimes; check **Unique Bundle Ids** in `AddressableAssetSettings` and whether catalog handles auto-release.
 **Fix** Only at a boundary where the live set is provably empty (bootstrap/title, after all gameplay scopes are disposed) — which requires the ownership registry. `CheckForCatalogUpdates` defaults to `autoReleaseHandle: true`, so copy its `Result` in the `Completed` callback or pass `false`. Enable *Unique Bundle Ids* only if updating while loaded is unavoidable, and state the documented cost, which is **memory, not only patch size**: it "can increase memory consumption since you will still have the original AssetBundles in memory after loading the updated ones." The documented alternatives are the ones to try first — "update the catalog before loading assets or unload the AssetBundles before the updating the catalog."

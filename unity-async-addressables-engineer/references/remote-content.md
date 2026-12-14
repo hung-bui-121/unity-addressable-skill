@@ -215,12 +215,21 @@ requests are blocked until the operation is finished."
 Updating with content loaded is additionally hazardous: "there might be conflicts between the loaded AssetBundles and
 the updated versions." Documented mitigations: update before loading, unload first, or enable **Unique Bundle Ids**
 ("requires rebuilding more bundles during updates" — a direct patch-size tax, [content-update.md](content-update.md)).
-Mid-gameplay the call stalls every in-flight load (streaming, UI icons, audio), then hands you a locator whose bundle
-identities may disagree with bundles already open; the CRC/load failures surface later, elsewhere, looking unrelated.
+Mid-gameplay the call hands you a locator whose bundle identities may disagree with bundles already open; the
+CRC/load failures surface later, elsewhere, looking unrelated.
+
+> **Do not rely on the documented blocking to sequence anything.** In package source the only mechanism that would
+> queue other requests behind an update is `ShouldChainRequest` / `ChainOperation` testing
+> `m_ActiveUpdateOperation` — and no runtime code assigns that field (only the package's tests do)
+> `[AddressablesImpl.cs, package source 1.21.21 / 2.11.2 / 5.0.0]`. Read as written, loads issued during
+> `UpdateCatalogs` are **not** held back; they resolve against whichever locators are installed at that instant.
+> Sequence the update yourself: nothing else in flight, boot or return-to-title only. Not reproduced in a player —
+> if the distinction matters to a decision, test it: start a load in the same frame as `UpdateCatalogs` and log
+> which completes first.
 
 ```csharp
 // Boot/patch phase only: UpdateCatalogs blocks every other Addressables request while it runs.
-// Owns and releases both handles, on success, failure and cancellation.
+// Releases both handles on success and failure; a check abandoned by cancellation is left to Addressables.
 public static async UniTask<bool> UpdateCatalogsAsync(CancellationToken ct)
 {
     var check = Addressables.CheckForCatalogUpdates(autoReleaseHandle: false);  // false so Result stays valid
@@ -230,7 +239,9 @@ public static async UniTask<bool> UpdateCatalogsAsync(CancellationToken ct)
         var ids = await check.ToUniTask().AttachExternalCancellation(ct);   // owned-preempt: the finally owns it
         stale = ids == null ? null : new List<string>(ids);      // copy out before we release the handle
     }
-    finally { if (check.IsValid()) Addressables.Release(check); }
+    // IsDone: an abandoned check is left for Addressables, which releases the previous check itself when
+    // the next one starts; releasing it here too over-releases (pitfalls.md OW12).
+    finally { if (check.IsValid() && check.IsDone) Addressables.Release(check); }
 
     if (stale == null || stale.Count == 0) return false;         // shipped catalog stays in use
 
