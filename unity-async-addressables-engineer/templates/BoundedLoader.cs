@@ -14,16 +14,17 @@
 //   That has to be said out loud because it is exactly what a raw UniTask.WhenAll over N loads gets
 //   wrong. WhenAll is fail-fast: the first exception completes the outer promise, the siblings are
 //   NEITHER cancelled NOR awaited, and their exceptions are dropped (TrySetException returns false)
-//   [UniTask 2.x]. Add the fact that Addressables cannot be cancelled in any shipped version (1.x-4.x)
+//   [UniTask 2.x]. Add the fact that Addressables cannot be cancelled in any shipped version (1.x through 5.0)
 //   and every sibling still lands, refcounted, held by nobody: one failure in a batch of 40 strands up
 //   to 39 assets and their bundles for the rest of the session.
 //
 //   So the workers below NEVER throw. They record per-slot outcomes, the WhenAll over the *workers*
 //   therefore cannot fail-fast, and the accounting block after it always runs. "Fail-fast" here means
-//   "stop STARTING new loads" — never "abandon what is in flight". In-flight loads are awaited (or
-//   cancelled and released immediately, which is legal in flight: the reference drops now, the operation
-//   keeps its own until it completes, then self-destroys). On the fail-fast path the caller receives
-//   nothing, so this loader also releases the successes: it releases what the caller never receives.
+//   "stop STARTING new loads" — never "abandon what is in flight". In-flight loads are awaited until
+//   they LAND, on a failure and on a cancellation alike: the handle await is never cancelled (the
+//   land-then-check shape, ../references/async-patterns.md §3.2). On the fail-fast and the cancel path the
+//   caller receives nothing, so this loader also releases the successes: it releases what the caller
+//   never receives.
 //
 // DEGREE IS A MEASUREMENT, NOT A CONSTANT. maxConcurrency comes from the File Access module's Reads in
 // Flight and integration headroom, not from a rule of thumb; remote content starts at Unity's "between 2
@@ -135,9 +136,14 @@ namespace Game.Assets
         /// PROGRESS is a COUNT (n of m keys), the honest currency for pipeline stage 5
         /// (../references/async-patterns.md §1.1, load). Bytes belong to the download stage and come from
         /// <c>GetDownloadStatus()</c> (../templates/PreloadGate.cs).
-        /// <para>CANCELLATION: <paramref name="ct"/> stops new starts and cancels the in-flight awaits;
-        /// it does not stop the Addressables operations (impossible) and does not stop any bytes already
-        /// moving. Everything started is released before the <c>OperationCanceledException</c> escapes.</para>
+        /// <para>CANCELLATION: <paramref name="ct"/> stops new starts. Loads already in flight are
+        /// awaited until they land — it does not stop the Addressables operations (impossible) or any
+        /// bytes already moving, and the handle awaits are never cancelled — so the
+        /// <c>OperationCanceledException</c> escapes once the loads already in flight (at most
+        /// <paramref name="maxConcurrency"/>) have landed, not on the next frame. A transfer that hangs
+        /// holds it until the group's Request Timeout fails that load; the token cannot. Everything
+        /// started is released before it escapes, and <paramref name="progress"/> is not called again
+        /// once the token is cancelled.</para>
         /// </remarks>
         public static async UniTask<BoundedLoadBatch<T>> LoadAsync<T>(
             IReadOnlyList<AssetId<T>> ids, int maxConcurrency, BoundedLoadPolicy policy,
@@ -146,9 +152,9 @@ namespace Game.Assets
             if (ids == null) throw new ArgumentNullException(nameof(ids));
             if (maxConcurrency < 1) throw new ArgumentOutOfRangeException(nameof(maxConcurrency));
             ct.ThrowIfCancellationRequested();
-            // ^ BEFORE any handle exists. With an already-cancelled token ToUniTask returns
-            //   UniTask.FromCanceled before any release logic runs, so autoReleaseWhenCanceled is
-            //   silently bypassed and a handle created first leaks (UniTask #684, 2.5.2 -> 2.5.11).
+            // ^ BEFORE any handle exists: nothing queued can be cancelled, so a caller that is already
+            //   gone starts nothing. (No token is ever handed to a handle await below, so the
+            //   already-cancelled-token leak of UniTask #684 has no way in.)
 
             var count = ids.Count;   // slot per input index == results in INPUT ORDER, whoever loads them
             var handles = new AsyncOperationHandle<T>[count];
@@ -207,22 +213,23 @@ namespace Game.Assets
                                       // statements, or the leak window is open (async-patterns.md A2).
                     try
                     {
-                        // The token IS passed: this handle is already owned by the array above, so a
-                        // cancelled await cannot orphan it — this is the case where cancelling an
-                        // Addressables await is safe. autoReleaseWhenCanceled is deliberately not passed:
-                        // the catch below is the single release path, it covers failure too, and it
-                        // compiles on UniTask <= 2.5.1 which has no such parameter.
-                        // Cost of cancelling the await here: this call site is exposed to UniTask #649
-                        // (pooled-awaiter cross-talk after a cancelled Addressables await). The mitigation
-                        // menu, and what each one costs, is ../references/async-patterns.md §3.2.
-                        assets[i] = await h.ToUniTask(cancellationToken: ct);
+                        // land-then-check: NO token on the handle await, so it is never cancelled and
+                        // never causes UniTask #649 (the pooled-source cross-talk after a cancelled
+                        // Addressables await). It can still be that defect's victim while any other site
+                        // in the process passes a token to a handle await of the same T. The "check" is
+                        // the loop's own token test above and the accounting after WhenAll: a load that
+                        // lands after a cancellation stays in handles[i] — owned by the array — and is
+                        // released there with the rest.
+                        // Cost: a cancelled batch ends when its in-flight loads have landed, not at once.
+                        assets[i] = await h.ToUniTask();
                     }
                     catch (Exception ex)
                     {
-                        // Cancelled or failed, same obligation. A FAILED operation still holds a
-                        // reference, so the failed handle must be released too.
+                        // Only a FAILED load arrives here — never a cancellation — so every exception is
+                        // recorded. A failed operation still holds a reference: release it too.
                         ReleaseSlot(i);
-                        if (!(ex is OperationCanceledException)) { errors[i] = ex; faulted = true; }
+                        errors[i] = ex;
+                        faulted = true;
                         Report();
                         continue;   // the loop's own token/fault checks decide whether to keep going
                     }
@@ -244,7 +251,9 @@ namespace Game.Assets
             void Report()
             {
                 done++;
-                if (progress == null) return;
+                // After a cancel the in-flight loads still land here one by one; the screen that owned
+                // the sink is usually gone by then, so it is not called again.
+                if (progress == null || ct.IsCancellationRequested) return;
                 try { progress.Report(count == 0 ? 1f : (float)done / count); }
                 catch (Exception ex) { Debug.LogException(ex); }
             }

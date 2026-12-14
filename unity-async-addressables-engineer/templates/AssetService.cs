@@ -5,7 +5,7 @@
 //
 // INVARIANTS. Break one and the comments below stop being true.
 // I1  Ownership is assigned before the first await: LoadAssetAsync queues the operation immediately and no
-//     shipped version (1.x-4.x) can cancel it, so nothing awaitable or throwable sits between handle
+//     shipped version (1.x through 5.0) can cancel it, so nothing awaitable or throwable sits between handle
 //     creation and the statement that stores it. That is why LoadAsync is NOT an async method.
 // I2  One handle per registry entry — per (address, requested type) — in one field, released from one
 //     place (ReleaseEntry). Release is idempotent at the OWNER (Entry.Released), never at the handle: the
@@ -103,10 +103,11 @@ namespace Game.Assets
         {
             ThrowIfDisposed();
             ct.ThrowIfCancellationRequested();
-            // ^ Check the token BEFORE creating a handle. With an already-cancelled token UniTask's
-            //   ToUniTask returns UniTask.FromCanceled before any release logic runs, so a handle created
-            //   first leaks even with autoReleaseWhenCanceled: true (UniTask #684, 2.5.2 -> 2.5.11 and
-            //   master). That is the cancel-storm leak in fast UI navigation.
+            // ^ Check the token BEFORE creating a handle: nothing queued can be cancelled, so a requester
+            //   that is already gone must not start an operation. In code that hands a token to ToUniTask
+            //   this is also the only defence against UniTask #684 (an already-cancelled token returns
+            //   FromCanceled before any release logic — the cancel-storm leak in fast UI navigation); this
+            //   class never passes a token to a handle await, so it is not exposed to it.
 
             // A null address used to be rejected by the string-keyed dictionary; the struct key would let
             // it through to Addressables, so say it here: this is a default(AssetId<T>), never a load.
@@ -162,11 +163,11 @@ namespace Game.Assets
             return AwaitClaimAsync<T>(entry, pending, ct);
         }
 
-        // Drives the shared load exactly once, UNCANCELLED on purpose: cancelling it could not stop the
-        // operation, would strand every other waiter on the completion source, and (through UniTask
-        // 2.5.11) risks the pooled-awaiter cross-talk of UniTask #649, where a cancelled Addressables
-        // await leaves a stale Completed subscription that can resolve a LATER await with an OLDER
-        // operation's result.
+        // Drives the shared load exactly once, UNCANCELLED on purpose — no token reaches this await.
+        // Cancelling it could not stop the operation, would strand every other waiter on the completion
+        // source, and as the polled-token shape (through UniTask 2.5.11) would be exposed to the
+        // pooled-source cross-talk of UniTask #649, where a cancelled Addressables await leaves a stale
+        // Completed subscription that can resolve a LATER await with an OLDER operation's result.
         async UniTask DriveAsync<T>(Entry entry, AsyncOperationHandle<T> handle) where T : UnityEngine.Object
         {
             var pending = entry.Pending;
@@ -191,10 +192,14 @@ namespace Game.Assets
         {
             try
             {
-                // AttachExternalCancellation cancels THIS await only ("Ignore task result when cancel
-                // raised first"): the inner work keeps running and its outcome is discarded. A leak
-                // generator anywhere the awaiter owns the handle — correct here precisely because it does
-                // not: the Entry owned the handle before anyone awaited (I1/I5).
+                // The owned-preempt shape (../references/async-patterns.md §3.2). AttachExternalCancellation
+                // cancels THIS await only ("Ignore task result when cancel raised first"): the inner work
+                // keeps running and its outcome is discarded. A leak generator anywhere the awaiter owns
+                // the handle — correct here precisely because it does not: the Entry owned the handle
+                // before anyone awaited (I1/I5). Its cost: cancellation is observed synchronously, so the
+                // continuation — the catch below, ReleaseClaim included — runs inside the canceller's
+                // cts.Cancel(), on its stack and thread. That is registry bookkeeping only, no
+                // Addressables call, but the registry is not thread-safe: cancel on the main thread.
                 var asset = await pending.AttachExternalCancellation(ct);
                 if (asset is T typed) return typed;
                 // Defensive, assert-style: the entry's key carries typeof(T), so its one shared load was
@@ -252,16 +257,21 @@ namespace Game.Assets
                                                        instantiateInWorldSpace: false, trackHandle: true);
             try
             {
-                var go = await handle.ToUniTask(cancellationToken: ct);
+                // land-then-check: no token on the handle await, so it always runs to completion, and the
+                // token is read once the instantiate has landed. This method owns the handle until it
+                // returns the instance, so on a cancel the instance EXISTS and is ours to undo: the throw
+                // goes to the catch below, which releases the handle and thereby destroys the instance.
+                var go = await handle.ToUniTask();
+                ct.ThrowIfCancellationRequested();
                 _liveInstances++;
                 return go;
             }
             catch
             {
-                // Releasing an instantiate handle destroys the instance as well as decrementing
-                // (ReleaseInstance(handle) is literally handle.Release()). Releasing in flight is legal:
-                // the operation keeps its own reference until it completes, then self-destroys.
-                // autoReleaseWhenCanceled is deliberately unused — this catch is the single release path.
+                // The single release path, for a cancel after landing and for a failed instantiate alike
+                // (a failed operation still holds a reference). Releasing an instantiate handle destroys
+                // the instance as well as decrementing (ReleaseInstance(handle) is literally
+                // handle.Release()). autoReleaseWhenCanceled is never passed.
                 if (handle.IsValid()) Addressables.Release(handle);
                 throw;
             }
@@ -323,7 +333,10 @@ namespace Game.Assets
             ThrowIfDisposed();
             ct.ThrowIfCancellationRequested();
             var handle = Addressables.GetDownloadSizeAsync((IEnumerable)ToKeys(ids));
-            try { return await handle.ToUniTask(cancellationToken: ct); }
+            // owned-preempt: the finally below owns the handle, so the WAIT may stop the moment the token
+            // is cancelled (inside the canceller's cts.Cancel(), which is where that finally then runs)
+            // while the query finishes by itself. Nothing reads the handle after an abandoned await.
+            try { return await handle.ToUniTask().AttachExternalCancellation(ct); }
             // Mandatory: GetDownloadSizeAsync has no autoReleaseHandle overload [Addressables 2.7].
             finally { if (handle.IsValid()) Addressables.Release(handle); }
         }
@@ -347,12 +360,20 @@ namespace Game.Assets
                 // changes what the progress bar means. With Percent, a fully-cached cohort reads 0 until
                 // IsDone, then 1 — formula and doc-vs-source note in
                 // ../references/addressables-runtime.md §1.
-                await handle.ToUniTask(progress, cancellationToken: ct);
+                //
+                // owned-preempt: the finally below owns the handle, so a cancel or a caller's timeout stops
+                // the WAIT at once — inside the canceller's cts.Cancel(), where that finally then runs —
+                // while the transfer carries on. Through the glue helper rather than inline because the
+                // progress is polled off the handle await, which is never cancelled: the helper also stops
+                // the reports when the wait ends, instead of when the operation lands.
+                await handle.AwaitOwnedPreemptAsync(progress, ct);
             }
             finally
             {
-                // Release before loading: "the returned handle must be released before Assets can be
-                // loaded from the downloaded bundles", and holding it keeps those bundles referenced.
+                // Every path: success, failure, cancel (in flight is legal — the operation keeps its own
+                // reference until it completes). Release before loading: "the returned handle must be
+                // released before Assets can be loaded from the downloaded bundles", and holding it keeps
+                // those bundles referenced.
                 if (handle.IsValid()) Addressables.Release(handle);
             }
             // Downloaded is not loaded: bundles are on disk now, nothing is in memory.

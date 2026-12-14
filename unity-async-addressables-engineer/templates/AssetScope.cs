@@ -162,11 +162,15 @@ namespace Game.Assets
         /// Meshes, Materials, or other assets that they depend on" [Addressables 1.20] — no exception,
         /// no log, usually first seen after the next level transition.</para>
         /// <para>2. CANCEL BEFORE RELEASE. Release invalidates the handle, and touching an invalidated
-        /// handle throws <c>Exception("Attempting to use an invalid operation handle")</c>, so the
-        /// awaiters must stop first. Cancelling does not stop the operations — no cancel API exists in
-        /// any shipped Addressables line — it only stops your resumptions.</para>
-        /// <para>3. DRAIN. Give the cancelled awaits a bounded number of frames to land, so no completion
-        /// callback races the releases. The drain must use a token this scope did not just cancel.</para>
+        /// handle throws <c>Exception("Attempting to use an invalid operation handle")</c>, so every
+        /// awaiter must have seen the cancellation first. An owned-preempt await sees it right here,
+        /// inside this <c>Cancel()</c>; a land-then-check await sees it when its operation lands, which
+        /// is what step 3 waits for (shapes: ../references/async-patterns.md §3.2). Cancelling does not
+        /// stop the operations — no cancel API exists in any shipped Addressables line — it only stops
+        /// your resumptions.</para>
+        /// <para>3. DRAIN. Give the in-flight operations a bounded number of frames to land, so no
+        /// completion callback races the releases. The drain must use a token this scope did not just
+        /// cancel.</para>
         /// <para>4. OWNED DISPOSABLES, LIFO. Pools destroy their instances and then release their own
         /// prefab reference: instances before prefab handles, enforced by the pool itself.</para>
         /// <para>5. TRACKED HANDLES, exactly once each.</para>

@@ -120,6 +120,16 @@ namespace Game.Assets
         public bool ZeroSizeMeansCached = true;
     }
 
+    /// <remarks>
+    /// CANCELLING THREAD: the size query (<see cref="EvaluateAsync"/>, <see cref="RequestAsync"/>) and the
+    /// location lookup that opens <see cref="DownloadAsync"/> stop their waits AT ONCE (owned-preempt):
+    /// the handle is released through <c>Addressables.Release</c> and the caller is resumed inside the
+    /// canceller's <c>cts.Cancel()</c>, on its thread. Cancel on the MAIN thread.
+    /// <c>cts.CancelAfter(...)</c> and <c>new CancellationTokenSource(TimeSpan)</c> fire on a thread-pool
+    /// timer: use UniTask's <c>cts.CancelAfterSlim(..., DelayType.Realtime)</c>, which fires on the
+    /// PlayerLoop. And expect the exception of a pending call to arrive inside your own <c>Cancel()</c>
+    /// call. (The byte-polling loop of <see cref="DownloadAsync"/> observes the token on the PlayerLoop.)
+    /// </remarks>
     public sealed class PreloadGate
     {
         readonly DownloadGatePolicy _policy;
@@ -140,6 +150,8 @@ namespace Game.Assets
         /// CURRENT cache state: re-query immediately before downloading and never persist it in a field,
         /// because any cache clear, catalog update or OS eviction invalidates it.
         /// </summary>
+        /// <remarks>CANCELLATION: stops the wait at once, inside the canceller's <c>Cancel()</c> — see
+        /// CANCELLING THREAD on <see cref="PreloadGate"/>.</remarks>
         public async UniTask<GateVerdict> EvaluateAsync(IReadOnlyList<string> keysOrLabels,
                                                        CancellationToken ct)
         {
@@ -147,7 +159,11 @@ namespace Game.Assets
 
             var handle = Addressables.GetDownloadSizeAsync((IEnumerable)ToList(keysOrLabels));
             long wire;
-            try { wire = await handle.ToUniTask(cancellationToken: ct); }
+            // owned-preempt (../references/async-patterns.md §3.2): the finally owns the handle, so a
+            // stage timeout or a cancel stops the WAIT at once — inside the canceller's cts.Cancel(),
+            // where that finally then runs — while the size query finishes by itself. `wire` is assigned
+            // only when the query really completed; nothing reads the handle after an abandoned await.
+            try { wire = await handle.ToUniTask().AttachExternalCancellation(ct); }
             finally { if (handle.IsValid()) Addressables.Release(handle); }   // no autoRelease overload
 
             if (wire == 0 && _policy.ZeroSizeMeansCached)
@@ -164,6 +180,8 @@ namespace Game.Assets
 
         /// <summary>Evaluate, ask if the policy says to, report the final decision. Still downloads
         /// nothing: the caller decides whether to proceed, so "declined" stays a first-class state.</summary>
+        /// <remarks>CANCELLATION: as <see cref="EvaluateAsync"/> while the size query is pending; after
+        /// that, whatever the consent implementation does with the token.</remarks>
         public async UniTask<GateVerdict> RequestAsync(IReadOnlyList<string> keysOrLabels,
                                                       CancellationToken ct)
         {
@@ -188,6 +206,9 @@ namespace Game.Assets
         /// re-fetched) and app-level attempts compose multiplicatively with the group's own Retry Count:
         /// read that value before adding a loop (../references/async-patterns.md §6).</para>
         /// </summary>
+        /// <remarks>CANCELLATION: at once, inside the canceller's <c>Cancel()</c>, while the location
+        /// lookup is pending (see CANCELLING THREAD on <see cref="PreloadGate"/>); within a frame, on the
+        /// PlayerLoop, once bytes are being polled. Neither stops the transfer.</remarks>
         public async UniTask<GateDecision> DownloadAsync(IReadOnlyList<string> keysOrLabels,
                                                         IProgress<DownloadProgress> progress,
                                                         CancellationToken ct)
@@ -198,14 +219,19 @@ namespace Game.Assets
                 (IEnumerable)ToList(keysOrLabels), Addressables.MergeMode.Union);
             try
             {
-                var found = await locations.ToUniTask(cancellationToken: ct);
+                // owned-preempt again: the outer finally owns `locations`. If the token wins, `found` is
+                // never assigned, no download is started, and that finally releases the lookup in flight.
+                var found = await locations.ToUniTask().AttachExternalCancellation(ct);
                 if (found == null || found.Count == 0) return GateDecision.KeyResolvesToNothing;
 
                 var download = Addressables.DownloadDependenciesAsync(found, autoReleaseHandle: false);
                 try
                 {
-                    // Poll bytes on the PlayerLoop. IsValid() first: IsDone is `!IsValid() || op.IsDone`,
-                    // so a released handle reports done — safe here only because we still own this one.
+                    // Poll bytes on the PlayerLoop. There is NO handle await here at all — the token goes
+                    // to NextFrame, not to the handle — so none of the await shapes applies: cancellation
+                    // is observed on the PlayerLoop, within a frame, and the finally below owns the handle.
+                    // IsValid() first: IsDone is `!IsValid() || op.IsDone`, so a released handle reports
+                    // done — safe here only because we still own this one.
                     // This loop ends only when the operation ends or the token trips, so the token must be
                     // real: give the stage a realtime timeout AND set the group's Request Timeout, which is
                     // the only setting that can fail a hung transfer instead of waiting on it forever.

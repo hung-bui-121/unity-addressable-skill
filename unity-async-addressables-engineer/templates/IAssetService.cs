@@ -83,6 +83,20 @@ namespace Game.Assets
         T Value { get; }
     }
 
+    /// <summary>The service seam: the one layer that calls <c>Addressables.Release</c>.</summary>
+    /// <remarks>
+    /// CANCELLING THREAD — for every method below whose CANCELLATION note says the wait stops at once
+    /// (<c>LoadAsync</c>, <c>AcquireAsync</c>, <c>PreloadAsync</c>, <c>GetDownloadSizeAsync</c>,
+    /// <c>DownloadAsync</c>). The reference implementation delivers that cancellation synchronously: its
+    /// own cleanup and then the caller's continuation run inside the canceller's <c>cts.Cancel()</c>, on
+    /// its thread. For <c>GetDownloadSizeAsync</c> and <c>DownloadAsync</c> that cleanup calls
+    /// <c>Addressables.Release</c>; for <c>LoadAsync</c>, <c>AcquireAsync</c> and <c>PreloadAsync</c> it
+    /// is registry bookkeeping only. So cancel on the MAIN thread.
+    /// <c>cts.CancelAfter(...)</c> and <c>new CancellationTokenSource(TimeSpan)</c> fire on a thread-pool
+    /// timer: use UniTask's <c>cts.CancelAfterSlim(..., DelayType.Realtime)</c>, which fires on the
+    /// PlayerLoop. And expect the result or exception of a pending call to arrive inside your own
+    /// <c>Cancel()</c> call.
+    /// </remarks>
     public interface IAssetService
     {
         /// <summary>
@@ -104,9 +118,12 @@ namespace Game.Assets
         /// <para>
         /// CANCELLATION: cancels this caller's await only. The Addressables operation cannot be
         /// cancelled in any shipped version (there is no Cancel/Abort member on AsyncOperationHandle,
-        /// 1.x–4.x); it runs to completion, and other waiters on the same entry are unaffected. On
-        /// cancellation the implementation unwinds <i>this</i> caller's claim and throws
-        /// <see cref="OperationCanceledException"/>; the shared handle is not released.
+        /// 1.x through 5.0); it runs to completion, and other waiters on the same entry are unaffected.
+        /// On cancellation the implementation unwinds <i>this</i> caller's claim and throws
+        /// <see cref="OperationCanceledException"/>; the shared handle is not released. The reference
+        /// implementation stops this wait at once, so the caller's continuation runs inside the
+        /// canceller's <c>cts.Cancel()</c>, on its stack and thread — see CANCELLING THREAD on
+        /// <see cref="IAssetService"/>.
         /// </para>
         /// <para>FAILURE: throws the operation's own exception (an <c>InvalidKeyException</c> stays an
         /// <c>InvalidKeyException</c>). The failed handle is released by the service and the entry is
@@ -161,8 +178,10 @@ namespace Game.Assets
         /// the official recommendation for "hundreds of times per frame" [Addressables 1.14 / 1.17].
         /// The cost of that choice is that <i>you</i> own destroy ordering.
         /// </para>
-        /// <para>CANCELLATION: the instance may already exist when the token trips; the implementation
-        /// releases the instantiate handle, which also destroys the instance, then throws.</para>
+        /// <para>CANCELLATION: observed when the instantiate lands, not before (the reference
+        /// implementation never cancels the handle await). The instance exists by then; the
+        /// implementation releases the instantiate handle, which also destroys the instance, then
+        /// throws.</para>
         /// </remarks>
         UniTask<GameObject> InstantiateAsync(AssetId<GameObject> id, Transform parent, CancellationToken ct);
 
@@ -213,6 +232,9 @@ namespace Game.Assets
         /// <para>Returns 0 when everything is already cached — <b>except on WebGL, where it always
         /// returns the full AssetBundle size regardless of caching</b> [Addressables 2.5]. A download
         /// gate that trusts a zero must special-case WebGL.</para>
+        /// <para>CANCELLATION: stops the wait at once and releases the size handle; the query finishes
+        /// by itself. The reference implementation does both inside the canceller's
+        /// <c>cts.Cancel()</c> — see CANCELLING THREAD on <see cref="IAssetService"/>.</para>
         /// </remarks>
         UniTask<long> GetDownloadSizeAsync(IReadOnlyList<AssetId> ids, CancellationToken ct);
 
@@ -224,7 +246,9 @@ namespace Game.Assets
         /// "the returned handle must be released before Assets can be loaded from the downloaded
         /// bundles", and a retained download handle keeps those bundles referenced, which is a common
         /// cause of "peak memory doubled after we added a preload step" [Addressables 2.1 / 2.7].
-        /// <para>CANCELLATION: stops the await and the release; it does <b>not</b> stop the transfer.
+        /// <para>CANCELLATION: stops the wait at once — the reference implementation releases the
+        /// download handle and resumes the caller inside the canceller's <c>cts.Cancel()</c>, see
+        /// CANCELLING THREAD on <see cref="IAssetService"/> — and it does <b>not</b> stop the transfer.
         /// The only <c>webRequest.Abort()</c> on the bundle load path is the group's
         /// <c>Timeout</c>/<c>BundleTimeout</c>. "We cancel the download to save bandwidth" is false —
         /// verify with a network trace, not with logs.</para>
